@@ -1,3 +1,4 @@
+import os
 import numpy as np
 import pandas as pd
 import torch
@@ -9,18 +10,26 @@ from common import IMG_SIZE, LABELS, N_BINS
 
 def load_image(path):
     img = Image.open(path).convert("L")
-    w, h = img.size
-    s = min(w, h)
-    l, t = (w - s) // 2, (h - s) // 2
-    img = img.crop((l, t, l + s, t + s)).resize((IMG_SIZE, IMG_SIZE), Image.BILINEAR)
+    if img.size != (IMG_SIZE, IMG_SIZE):
+        w, h = img.size
+        s = min(w, h)
+        l, t = (w - s) // 2, (h - s) // 2
+        img = img.crop((l, t, l + s, t + s)).resize((IMG_SIZE, IMG_SIZE), Image.BILINEAR)
     return torch.from_numpy(np.asarray(img, dtype=np.float32) / 255.0).unsqueeze(0)
 
 
 class CXRDataset(Dataset):
-    def __init__(self, df, mode = "none"):
+    def __init__(self, df, mode="none", data_dir=None):
         assert mode in ("none", "labels", "score")
-        self.paths = df["path"].tolist()
+        
+        # Nếu có truyền thư mục gốc thì ghép vào, nếu không thì lấy thẳng cột path
+        if data_dir is not None:
+            self.paths = [os.path.join(data_dir, p) for p in df["path"]]
+        else:
+            self.paths = df["path"].tolist()
+            
         if mode == "labels":
+            # U-Ones: NaN -> 0.0, -1 (uncertain) -> 1.0
             lab = df[LABELS].astype(float).fillna(0.0).values
             self.y = np.where(lab == -1, 1.0, lab).astype(np.float32)
         elif mode == "score":
@@ -41,7 +50,7 @@ def score_to_bin_np(score):
 
 
 # lấy số ảnh cân bằng giữa các bin
-def balance_by_bin(df, per_bin, seed = 0):
+def balance_by_bin(df, per_bin, seed=0):
     bins = score_to_bin_np(df["score"].values)
     parts = []
     for b in range(N_BINS):

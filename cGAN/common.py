@@ -7,7 +7,10 @@ N_BINS = 10 # số điều kiện (bin) của cGAN
 IMG_SIZE = 256 # ảnh CXR xám 256x256
 
 # Bộ COVID-QU-Ex: một nhãn nhị phân, 1 = covid19, 0 = normal
-LABELS = ["covid19"]
+# Bộ CheXpert: có 14 nhãn
+LABELS = ["No Finding", "Enlarged Cardiomediastinum", "Cardiomegaly", "Lung Opacity",
+          "Lung Lesion", "Edema", "Consolidation", "Pneumonia", "Atelectasis",
+          "Pneumothorax", "Pleural Effusion", "Pleural Other", "Fracture", "Support Devices"]
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
