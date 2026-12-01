@@ -33,6 +33,8 @@ def to_bin(c):
     return (c.clamp(0, 1 - 1e-6) * N_BINS).long()
 
 
-# giá trị tâm của bin, dùng làm target c cho KL
+# giá trị bên trái của bin, dùng làm target c cho KL
+# def bin_center(b):
+#     return (b.float() + 0.5) / N_BINS
 def bin_center(b):
-    return (b.float() + 0.5) / N_BINS
+    return b.float() / N_BINS

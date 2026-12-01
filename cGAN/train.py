@@ -13,7 +13,7 @@ from classifier import load_target_classifier
 from common import DEVICE, N_BINS, bin_center, seed_everything, to_bin
 from data import CXRDataset, balance_by_bin, make_balanced_sampler, score_to_bin_np
 from losses import (classifier_consistency_loss, d_loss, g_adv_loss,
-                    reconstruction_loss_l1)
+                    reconstruction_loss_l1, embedding_loss_l2)
 from models import Discriminator, Explainer
 from visualize import progressive_counterfactuals, save_strip_png
 
@@ -205,19 +205,22 @@ def main():
             with torch.autocast(device_type=DEVICE.type, dtype=torch.float16, enabled=a.use_amp):
                 z = X.E(x)
                 x_c = X.G(z, bin_c)  # Ảnh phản thực tế mục tiêu c
+                z_cyc = X.E(x_c)
+                x_self = X.G(z, bin_x)
+                x_cyc = X.G(z_cyc, bin_x)
 
                 # (A) Data consistency (GAN adversarial loss)
                 l_adv = g_adv_loss(D(x_c, bin_c))
 
-                # (B) Classifier consistency (Bernoulli KL divergence)
+                # (B) Classifier consistency (fake_evaluation + recons_evaluation)
                 with torch.autocast(device_type=DEVICE.type, dtype=torch.float16, enabled=False):
                     f_pred = f(((x_c.float() + 1) / 2))
-                    l_f = classifier_consistency_loss(f_pred, c_target.float())
+                    f_cyc_pred = f(((x_cyc.float() + 1) / 2))
+                    l_f = (classifier_consistency_loss(f_pred, c_target.float())
+                           + classifier_consistency_loss(f_cyc_pred, fx.float()))
 
-                # (C) Self-consistency & Cyclic reconstruction (L1 loss)
-                x_self = X.G(z, bin_x)
-                x_cyc = X.G(X.E(x_c), bin_x)
-                l_rec = reconstruction_loss_l1(x, x_self, x_cyc)
+                # (C) Self-consistency: L1 (self & cyc) + L2 embedding
+                l_rec = reconstruction_loss_l1(x, x_self, x_cyc) + embedding_loss_l2(z, z_cyc)
 
                 # Tổng hợp hàm mất mát của Generator
                 l_g = a.lam_gan * l_adv + a.lam_f * l_f + a.lam_rec * l_rec
