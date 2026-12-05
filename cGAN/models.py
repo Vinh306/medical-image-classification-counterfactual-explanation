@@ -31,7 +31,8 @@ class EncBlock(nn.Module):
         super().__init__()
         self.bn1, self.c1 = nn.BatchNorm2d(i), conv3(i, o)
         self.bn2, self.c2 = nn.BatchNorm2d(o), conv3(o, o)
-        self.sc = SN(conv1(i, o))
+        # self.sc = SN(conv1(i, o))
+        self.sc = conv1(i,o)
 
     def forward(self, x):
         h = self.c1(F.avg_pool2d(F.relu(self.bn1(x)), 2))
@@ -44,7 +45,8 @@ class GenBlock(nn.Module):
         super().__init__()
         self.bn1, self.c1 = CondBN(i, n_bins), conv3(i, o)
         self.bn2, self.c2 = CondBN(o, n_bins), conv3(o, o)
-        self.sc = SN(conv1(i, o))
+        # self.sc = SN(conv1(i, o))
+        self.sc = conv1(i,o)
 
     def forward(self, x, y):
         h = F.interpolate(F.relu(self.bn1(x, y)), scale_factor=2, mode="nearest")

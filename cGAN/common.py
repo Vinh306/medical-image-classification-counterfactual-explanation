@@ -36,5 +36,8 @@ def to_bin(c):
 # giá trị bên trái của bin, dùng làm target c cho KL
 # def bin_center(b):
 #     return (b.float() + 0.5) / N_BINS
+# def bin_center(b):
+#     return b.float() / N_BINS
 def bin_center(b):
-    return b.float() / N_BINS
+    c = b.float() / N_BINS
+    return torch.where(b == N_BINS - 1, torch.full_like(c, 0.99), c)

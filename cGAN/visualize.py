@@ -2,7 +2,7 @@ import numpy as np
 import torch
 from PIL import Image, ImageDraw
 
-from common import DEVICE, N_BINS
+from common import DEVICE, N_BINS, bin_center
 
 
 @torch.no_grad()
@@ -38,7 +38,8 @@ def save_grid_png(path: str, x01, xcs, preds, fx, ncols=6):
     gray = lambda t: t.detach().cpu().repeat(3, 1, 1)
     d = difference_map(xcs[None])[0]
     tiles = [gray(x01)] + [gray(t) for t in xcs] + [0.4 * gray(x01) + 0.6 * _heat(d)]
-    names = [f"Input f={fx:.2f}"] + [f"c={(b + 0.5) / N_BINS:.2f} f={p:.2f}" for b, p in enumerate(preds.tolist())]
+    c_vals = bin_center(torch.arange(N_BINS)).tolist()
+    names = [f"Input f={fx:.2f}"] + [f"c={c:.2f} f={p:.2f}" for c, p in zip(c_vals, preds.tolist())]
     names.append("|x(c=0)-x(c=1)|")
 
     H, W = x01.shape[-2:]
