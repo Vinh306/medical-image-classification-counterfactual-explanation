@@ -34,7 +34,7 @@ def save_strip_png(path: str, x01, xcs, preds, fx):
     save_grid_png(path, x01, xcs, preds, fx, ncols=12)
 
 
-def save_grid_png(path: str, x01, xcs, preds, fx, ncols=6):
+def save_grid_png(path: str, x01, xcs, preds, fx, ncols=6, gap=8):
     gray = lambda t: t.detach().cpu().repeat(3, 1, 1)
     d = difference_map(xcs[None])[0]
     tiles = [gray(x01)] + [gray(t) for t in xcs] + [0.4 * gray(x01) + 0.6 * _heat(d)]
@@ -46,7 +46,9 @@ def save_grid_png(path: str, x01, xcs, preds, fx, ncols=6):
     text_h = 24
     nrows = (len(tiles) + ncols - 1) // ncols
 
-    canvas = Image.new("RGB", (ncols * W, nrows * (H + text_h)), (15, 15, 15))
+    canvas_w = ncols * W + (ncols + 1) * gap
+    canvas_h = nrows * (H + text_h) + (nrows + 1) * gap
+    canvas = Image.new("RGB", (canvas_w, canvas_h), (15, 15, 15))
     draw = ImageDraw.Draw(canvas)
 
     for idx, (tile, title) in enumerate(zip(tiles, names)):
@@ -55,8 +57,8 @@ def save_grid_png(path: str, x01, xcs, preds, fx, ncols=6):
         tile_np = (tile.clamp(0, 1).permute(1, 2, 0).numpy() * 255).astype(np.uint8)
         tile_img = Image.fromarray(tile_np)
 
-        x_pos = c * W
-        y_pos = r * (H + text_h)
+        x_pos = gap + c * (W + gap)
+        y_pos = gap + r * (H + text_h + gap)
         canvas.paste(tile_img, (x_pos, y_pos))
         draw.text((x_pos + 6, y_pos + H + 4), title, fill=(255, 255, 255))
 
