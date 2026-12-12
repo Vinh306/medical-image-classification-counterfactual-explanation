@@ -178,7 +178,10 @@ class Trainer:
                          ("rec/cls", cls_l), ("rec/delta", dpen)]:
                 self.stat(n, v)
         dst.sync_grads(list(self.G.parameters()) + list(self.E.parameters()))
-        self.opt_G.step(); self.opt_E.step()
+        torch.nn.utils.clip_grad_norm_(self.G.parameters(), 10.0)
+        torch.nn.utils.clip_grad_norm_(self.E.parameters(), 10.0)
+        self.opt_G.step()
+        self.opt_E.step()
 
     def phase_G_reg(self, zs):
         a = self.a

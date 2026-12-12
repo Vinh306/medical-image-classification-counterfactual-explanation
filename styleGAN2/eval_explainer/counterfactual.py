@@ -1,0 +1,127 @@
+import torch
+import torch.nn.functional as F
+
+from ..agent.agent import StyleSpaceAgent, build_layer_mask, load_ge_from_checkpoint
+
+CHEXPERT_LABELS = [
+    "No Finding", "Enlarged Cardiomediastinum", "Cardiomegaly", "Lung Opacity",
+    "Lung Lesion", "Edema", "Consolidation", "Pneumonia", "Atelectasis",
+    "Pneumothorax", "Pleural Effusion", "Pleural Other", "Fracture", "Support Devices",
+]
+
+
+def resolve_target_idx(target, num_classes):
+    if num_classes == 1:
+        return 0
+    if isinstance(target, int) or str(target).isdigit():
+        idx = int(target)
+        if not 0 <= idx < num_classes:
+            raise ValueError(f"Chỉ số nhãn {idx} nằm ngoài [0, {num_classes - 1}].")
+        return idx
+    if target not in CHEXPERT_LABELS:
+        raise ValueError(f"Nhãn '{target}' không hợp lệ. Chọn index 0..{num_classes - 1} hoặc một trong: {CHEXPERT_LABELS}")
+    idx = CHEXPERT_LABELS.index(target)
+    if idx >= num_classes:
+        raise ValueError(f"Nhãn '{target}' (index {idx}) vượt quá num_classes={num_classes}.")
+    return idx
+
+
+def load_explainer(agent_ckpt, device, sg2_ckpt=None, use_ema=True):
+    """Tải StyleGAN2 (G, E) và StyleSpaceAgent từ checkpoint."""
+    ck = torch.load(agent_ckpt, map_location="cpu", weights_only=False)
+    sg2_path = sg2_ckpt or ck["sg2_ckpt"]
+    mode = ck.get("mode", "bernoulli")
+    blackbox_ckpt = ck.get("blackbox_ckpt")
+
+    G, E, sg2_args = load_ge_from_checkpoint(sg2_path, device, use_ema=use_ema)
+    agent = StyleSpaceAgent(ck["style_dim"], ck["num_classes"]).to(device).eval()
+    agent.load_state_dict(ck["agent"])
+    agent.requires_grad_(False)
+    return G, E, agent, mode, sg2_args, blackbox_ckpt
+
+
+@torch.no_grad()
+def blackbox_prob(blackbox, x_m11, target_idx):
+    """Tính xác suất dự đoán của mô hình hộp đen cho nhãn target_idx trên ảnh [-1, 1]."""
+    logits = blackbox.net(blackbox._prep(x_m11))
+    probs = torch.softmax(logits, dim=1) if blackbox.mode == "softmax" else torch.sigmoid(logits)
+    return probs[:, target_idx]
+
+
+def generate_counterfactual(
+    G,
+    E,
+    agent,
+    x_m11,
+    target_idx,
+    target_prob,
+    mode="bernoulli",
+    steps=50,
+    lr=0.05,
+    min_res=32,
+    l1_weight=0.01,
+    l2_weight=0.01,
+    preserve_other_weight=0.1,
+    noise_mode="const",
+):
+    """Sinh ảnh phản thực [-1, 1] bằng cách tối ưu delta trong StyleSpace qua StyleSpaceAgent."""
+    device = x_m11.device
+    g_channels = getattr(G.synthesis, "img_channels", x_m11.shape[1])
+    if x_m11.shape[1] == 1 and g_channels == 3:
+        x_in = x_m11.repeat(1, 3, 1, 1)
+    elif x_m11.shape[1] == 3 and g_channels == 1:
+        x_in = x_m11.mean(dim=1, keepdim=True)
+    else:
+        x_in = x_m11
+
+    with torch.no_grad():
+        ws, _ = E(x_in)
+        base_styles = G.synthesis.compute_styles(ws)
+        s0 = G.synthesis.styles_to_vector(base_styles).detach()
+        logits0 = agent(s0)
+        p0 = torch.softmax(logits0, dim=1) if mode == "softmax" else torch.sigmoid(logits0)
+
+    mask = build_layer_mask(G.synthesis, min_res=min_res, device=device)
+
+    if isinstance(target_prob, (int, float)):
+        t_prob = torch.full((x_in.shape[0],), float(target_prob), device=device)
+    else:
+        t_prob = target_prob.to(device).float()
+    t_prob = t_prob.clamp(1e-4, 1.0 - 1e-4)
+
+    delta = torch.zeros_like(s0, requires_grad=True)
+    opt = torch.optim.Adam([delta], lr=lr)
+
+    num_classes = p0.shape[1]
+    other_cols = [c for c in range(num_classes) if c != target_idx]
+
+    with torch.enable_grad():
+        for _ in range(steps):
+            s = s0 + delta * mask
+            logits = agent(s)
+
+            if mode == "softmax":
+                p_other0 = p0[:, other_cols]
+                p_other_sum = p_other0.sum(dim=1, keepdim=True).clamp_min(1e-6)
+                target_dist = torch.zeros_like(p0)
+                target_dist[:, target_idx] = t_prob
+                if other_cols:
+                    target_dist[:, other_cols] = (1.0 - t_prob.unsqueeze(1)) * (p_other0 / p_other_sum)
+                cls_loss = -(target_dist * F.log_softmax(logits, dim=1)).sum(dim=1).mean()
+            else:
+                cls_loss = F.binary_cross_entropy_with_logits(logits[:, target_idx], t_prob)
+                if preserve_other_weight > 0 and other_cols:
+                    other_loss = F.binary_cross_entropy_with_logits(logits[:, other_cols], p0[:, other_cols])
+                    cls_loss = cls_loss + preserve_other_weight * other_loss
+
+            prox_loss = l1_weight * delta.abs().mean() + l2_weight * delta.square().mean()
+            loss = cls_loss + prox_loss
+
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+
+    with torch.no_grad():
+        s_final = s0 + delta.detach() * mask
+        styles_cf = G.synthesis.vector_to_styles(s_final, base_styles)
+        return G.synthesis.render(styles_cf, noise_mode=noise_mode).clamp(-1.0, 1.0)
