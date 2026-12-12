@@ -13,7 +13,7 @@ def progressive_counterfactuals(G, E, agent, blackbox, x_m11, target_idx, mode="
     outs = []
     for c in levels:
         xc_m11 = generate_counterfactual(
-            G, E, agent, x_m11, target_idx=target_idx, target_prob=c, mode=mode, **opt_cfg
+            G, E, agent, x_m11, target_idx=target_idx, target_prob=c, mode=mode, blackbox=blackbox, **opt_cfg
         )
         outs.append((xc_m11 + 1.0) * 0.5)
     xcs01 = torch.stack(outs, dim=1)

@@ -38,7 +38,8 @@ def _run_group(
     for x_m11 in loader:
         x_m11 = x_m11.to(device)
         xc_m11 = generate_counterfactual(
-            G, E, agent, x_m11, target_idx=target_idx, target_prob=target_prob, mode=mode, **opt_cfg
+            G, E, agent, x_m11, target_idx=target_idx, target_prob=target_prob,
+            mode=mode, blackbox=blackbox, **opt_cfg,
         )
         with torch.no_grad():
             p_x = blackbox_prob(blackbox, x_m11, target_idx)
@@ -56,10 +57,12 @@ def _run_group(
 
 def main(argv=None):
     p = argparse.ArgumentParser(description="Đánh giá CV và FID cho toàn hệ thống StyleGAN2 + StyleSpaceAgent.")
-    p.add_argument("--agent-ckpt", required=True, help="Checkpoint StyleSpaceAgent (agent.pt)")
+    p.add_argument("--agent-ckpt", default=None, help="Checkpoint StyleSpaceAgent (bỏ trống nếu dùng --direct-blackbox)")
     p.add_argument("--data", required=True, help="Thư mục ảnh hoặc file .csv tập kiểm thử")
     p.add_argument("--sg2-ckpt", default=None, help="Ghi đè checkpoint StyleGAN2+Encoder")
     p.add_argument("--blackbox-ckpt", default=None, help="Ghi đè checkpoint hộp đen (mặc định lấy từ agent.pt)")
+    p.add_argument("--mode", default="bernoulli", choices=["bernoulli", "softmax"], help="Chế độ đầu ra của hộp đen khi không dùng agent.pt")
+    p.add_argument("--direct-blackbox", action="store_true", help="Tối ưu trực tiếp bằng gradient của blackbox(G(s)) thay vì qua Agent")
     p.add_argument("--target", default="Cardiomegaly", help="Tên nhãn hoặc index mục tiêu")
     p.add_argument("--csv-path-col", default="path")
     p.add_argument("--csv-filter", default=None, help="Lọc dòng CSV, ví dụ split=cgan_eval")
@@ -88,7 +91,7 @@ def main(argv=None):
     device = torch.device(a.device)
 
     G, E, agent, mode, sg2_args, saved_bb = load_explainer(
-        a.agent_ckpt, device, sg2_ckpt=a.sg2_ckpt, use_ema=not a.no_ema
+        a.agent_ckpt, device, sg2_ckpt=a.sg2_ckpt, use_ema=not a.no_ema, mode=a.mode
     )
     blackbox_ckpt = a.blackbox_ckpt or saved_bb
     if not blackbox_ckpt:
@@ -128,6 +131,7 @@ def main(argv=None):
         l2_weight=a.l2_weight,
         preserve_other_weight=a.preserve_other_weight,
         noise_mode=a.noise_mode,
+        direct_blackbox=a.direct_blackbox,
     )
 
     flip_n, real_n, cf_n = _run_group(

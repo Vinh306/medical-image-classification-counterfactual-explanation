@@ -26,26 +26,36 @@ def resolve_target_idx(target, num_classes):
     return idx
 
 
-def load_explainer(agent_ckpt, device, sg2_ckpt=None, use_ema=True):
-    """Tải StyleGAN2 (G, E) và StyleSpaceAgent từ checkpoint."""
-    ck = torch.load(agent_ckpt, map_location="cpu", weights_only=False)
-    sg2_path = sg2_ckpt or ck["sg2_ckpt"]
-    mode = ck.get("mode", "bernoulli")
-    blackbox_ckpt = ck.get("blackbox_ckpt")
+def load_explainer(agent_ckpt=None, device="cpu", sg2_ckpt=None, use_ema=True, mode="bernoulli"):
+    if agent_ckpt is not None:
+        ck = torch.load(agent_ckpt, map_location="cpu", weights_only=False)
+        sg2_path = sg2_ckpt or ck["sg2_ckpt"]
+        mode = ck.get("mode", mode)
+        blackbox_ckpt = ck.get("blackbox_ckpt")
+        G, E, sg2_args = load_ge_from_checkpoint(sg2_path, device, use_ema=use_ema)
+        agent = StyleSpaceAgent(ck["style_dim"], ck["num_classes"]).to(device).eval()
+        agent.load_state_dict(ck["agent"])
+        agent.requires_grad_(False)
+        return G, E, agent, mode, sg2_args, blackbox_ckpt
 
-    G, E, sg2_args = load_ge_from_checkpoint(sg2_path, device, use_ema=use_ema)
-    agent = StyleSpaceAgent(ck["style_dim"], ck["num_classes"]).to(device).eval()
-    agent.load_state_dict(ck["agent"])
-    agent.requires_grad_(False)
-    return G, E, agent, mode, sg2_args, blackbox_ckpt
+    if not sg2_ckpt:
+        raise ValueError("Cần truyền --sg2-ckpt khi không dùng --agent-ckpt.")
+    G, E, sg2_args = load_ge_from_checkpoint(sg2_ckpt, device, use_ema=use_ema)
+    return G, E, None, mode, sg2_args, None
 
 
 @torch.no_grad()
 def blackbox_prob(blackbox, x_m11, target_idx):
-    """Tính xác suất dự đoán của mô hình hộp đen cho nhãn target_idx trên ảnh [-1, 1]."""
     logits = blackbox.net(blackbox._prep(x_m11))
     probs = torch.softmax(logits, dim=1) if blackbox.mode == "softmax" else torch.sigmoid(logits)
     return probs[:, target_idx]
+
+
+def _predict_logits(G, base_styles, s, agent, blackbox, direct_blackbox, noise_mode):
+    if direct_blackbox:
+        img = G.synthesis.render(G.synthesis.vector_to_styles(s, base_styles), noise_mode=noise_mode)
+        return blackbox.net(blackbox._prep(img))
+    return agent(s)
 
 
 def generate_counterfactual(
@@ -63,8 +73,14 @@ def generate_counterfactual(
     l2_weight=0.01,
     preserve_other_weight=0.1,
     noise_mode="const",
+    blackbox=None,
+    direct_blackbox=False,
 ):
-    """Sinh ảnh phản thực [-1, 1] bằng cách tối ưu delta trong StyleSpace qua StyleSpaceAgent."""
+    if direct_blackbox and blackbox is None:
+        raise ValueError("direct_blackbox=True yêu cầu truyền blackbox.")
+    if not direct_blackbox and agent is None:
+        raise ValueError("Cần truyền agent khi direct_blackbox=False.")
+
     device = x_m11.device
     g_channels = getattr(G.synthesis, "img_channels", x_m11.shape[1])
     if x_m11.shape[1] == 1 and g_channels == 3:
@@ -76,9 +92,9 @@ def generate_counterfactual(
 
     with torch.no_grad():
         ws, _ = E(x_in)
-        base_styles = G.synthesis.compute_styles(ws)
+        base_styles = [st.detach() for st in G.synthesis.compute_styles(ws)]
         s0 = G.synthesis.styles_to_vector(base_styles).detach()
-        logits0 = agent(s0)
+        logits0 = _predict_logits(G, base_styles, s0, agent, blackbox, direct_blackbox, noise_mode)
         p0 = torch.softmax(logits0, dim=1) if mode == "softmax" else torch.sigmoid(logits0)
 
     mask = build_layer_mask(G.synthesis, min_res=min_res, device=device)
@@ -98,7 +114,7 @@ def generate_counterfactual(
     with torch.enable_grad():
         for _ in range(steps):
             s = s0 + delta * mask
-            logits = agent(s)
+            logits = _predict_logits(G, base_styles, s, agent, blackbox, direct_blackbox, noise_mode)
 
             if mode == "softmax":
                 p_other0 = p0[:, other_cols]

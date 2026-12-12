@@ -22,10 +22,12 @@ GROUPS = {
 
 def main(argv=None):
     p = argparse.ArgumentParser(description="Sinh và vẽ ảnh phản thực tiến triển cho hệ thống StyleGAN2 + StyleSpaceAgent.")
-    p.add_argument("--agent-ckpt", required=True, help="Checkpoint StyleSpaceAgent (agent.pt)")
+    p.add_argument("--agent-ckpt", default=None, help="Checkpoint StyleSpaceAgent (bỏ trống nếu dùng --direct-blackbox)")
     p.add_argument("--data", required=True, help="Thư mục ảnh hoặc file .csv")
     p.add_argument("--sg2-ckpt", default=None, help="Ghi đè checkpoint StyleGAN2+Encoder")
     p.add_argument("--blackbox-ckpt", default=None, help="Ghi đè checkpoint hộp đen (mặc định lấy từ agent.pt)")
+    p.add_argument("--mode", default="bernoulli", choices=["bernoulli", "softmax"], help="Chế độ đầu ra của hộp đen khi không dùng agent.pt")
+    p.add_argument("--direct-blackbox", action="store_true", help="Tối ưu trực tiếp bằng gradient của blackbox(G(s)) thay vì qua Agent")
     p.add_argument("--target", default="Cardiomegaly", help="Tên nhãn hoặc index mục tiêu")
     p.add_argument("--group", choices=list(GROUPS), default="any", help="Nhóm ảnh theo xác suất dự đoán")
     p.add_argument("--n", type=int, default=8, help="Số lượng ảnh phản thực cần vẽ")
@@ -53,7 +55,7 @@ def main(argv=None):
     os.makedirs(a.out_dir, exist_ok=True)
 
     G, E, agent, mode, sg2_args, saved_bb = load_explainer(
-        a.agent_ckpt, device, sg2_ckpt=a.sg2_ckpt, use_ema=not a.no_ema
+        a.agent_ckpt, device, sg2_ckpt=a.sg2_ckpt, use_ema=not a.no_ema, mode=a.mode
     )
     blackbox_ckpt = a.blackbox_ckpt or saved_bb
     if not blackbox_ckpt:
@@ -85,6 +87,7 @@ def main(argv=None):
         l2_weight=a.l2_weight,
         preserve_other_weight=a.preserve_other_weight,
         noise_mode=a.noise_mode,
+        direct_blackbox=a.direct_blackbox,
     )
 
     rows = []
