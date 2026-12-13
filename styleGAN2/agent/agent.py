@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from ..encoder import Encoder
 from ..generator import Generator
@@ -86,3 +87,72 @@ class StyleSpaceAgent(nn.Module):
         for blk in self.blocks:
             x = blk(x)
         return self.head(x)
+
+
+class SparseFeatureAgent(nn.Module):
+    def __init__(self, style_dim, num_classes, feat_dim=1024, bottleneck_dim=256, dropout=0.1, softplus_beta=5.0):
+        super().__init__()
+        self.register_buffer("s_mean", torch.zeros(style_dim))
+        self.register_buffer("s_scale", torch.ones(style_dim))
+        self.register_buffer("active_mask", torch.ones(style_dim))
+        self.softplus_beta = softplus_beta
+
+        self.lin = nn.Linear(style_dim, feat_dim)
+        self.bottleneck = nn.Sequential(
+            nn.Linear(style_dim, bottleneck_dim),
+            nn.LayerNorm(bottleneck_dim),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+            nn.Linear(bottleneck_dim, feat_dim),
+        )
+        self.head = nn.Linear(feat_dim, num_classes)
+        self.head.requires_grad_(False)
+
+    def set_stats(self, mean, std, active_thresh=1e-2, min_scale=0.1):
+        self.s_mean.copy_(mean)
+        self.active_mask.copy_((std > active_thresh).float())
+        self.s_scale.copy_(std.clamp_min(min_scale))
+
+    def set_frozen_head(self, classifier_layer):
+        with torch.no_grad():
+            self.head.weight.copy_(classifier_layer.weight)
+            self.head.bias.copy_(classifier_layer.bias)
+        self.head.requires_grad_(False)
+
+    def l1_weight_penalty(self):
+        return self.lin.weight.abs().mean() + self.bottleneck[0].weight.abs().mean()
+
+    def forward_with_features(self, s):
+        x = ((s - self.s_mean) / self.s_scale) * self.active_mask
+        h_hat = F.softplus(self.lin(x) + self.bottleneck(x), beta=self.softplus_beta)
+        logits = self.head(h_hat)
+        return logits, h_hat
+
+    def forward(self, s):
+        logits, _ = self.forward_with_features(s)
+        return logits
+
+
+def extract_blackbox_features_and_logits(blackbox, imgs_m11):
+    x = blackbox._prep(imgs_m11)
+    feats = F.relu(blackbox.net.features(x))
+    h = F.adaptive_avg_pool2d(feats, (1, 1)).flatten(1)
+    logits = blackbox.net.classifier(h)
+    return h, logits
+
+
+def load_agent_from_checkpoint(ck, device):
+    arch = ck.get("arch", "resmlp")
+    if arch == "sparse_feature":
+        agent = SparseFeatureAgent(
+            style_dim=ck["style_dim"],
+            num_classes=ck["num_classes"],
+            feat_dim=ck.get("feat_dim", 1024),
+            bottleneck_dim=ck.get("bottleneck_dim", 256),
+            softplus_beta=ck.get("softplus_beta", 5.0),
+        ).to(device).eval()
+    else:
+        agent = StyleSpaceAgent(ck["style_dim"], ck["num_classes"]).to(device).eval()
+    agent.load_state_dict(ck["agent"])
+    agent.requires_grad_(False)
+    return agent

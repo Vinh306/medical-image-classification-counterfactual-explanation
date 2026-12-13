@@ -5,7 +5,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from .agent import StyleSpaceAgent, load_ge_from_checkpoint
+from .agent import build_layer_mask, load_agent_from_checkpoint, load_ge_from_checkpoint
 from ..data import XrayDataset, list_images
 from ..losses import ClassifierKL
 
@@ -94,8 +94,11 @@ def compute_fidelity_metrics(logits_ag, p_bb, mode):
     }
 
 
-def compute_gradient_alignment(G, E, blackbox, agent, loader, mode, max_samples, device):
-    cos_list, norm_ag_list, norm_bb_list = [], [], []
+def compute_gradient_alignment(G, E, blackbox, agent, loader, mode, max_samples, device, min_res=16):
+    cos_list, cos_mask_list, norm_ag_list, norm_bb_list = [], [], [], []
+    infer_mask = build_layer_mask(G.synthesis, min_res=min_res, device=device)
+    if hasattr(agent, "active_mask"):
+        infer_mask = infer_mask * agent.active_mask
     seen = 0
     for imgs in loader:
         if seen >= max_samples:
@@ -107,8 +110,17 @@ def compute_gradient_alignment(G, E, blackbox, agent, loader, mode, max_samples,
             ws, _ = E(imgs)
             base_styles = G.synthesis.compute_styles(ws)
             s_det = G.synthesis.styles_to_vector(base_styles)
-            p_bb = blackbox.net(blackbox._prep(imgs))
-            target_cls = p_bb.argmax(dim=1)
+            rec0 = G.synthesis.render(base_styles, noise_mode="const")
+            logits0 = blackbox.net(blackbox._prep(rec0))
+            if mode == "softmax":
+                target_cls = logits0.argmax(dim=1)
+            else:
+                p0 = torch.sigmoid(logits0)
+                target_cls = p0.argmax(dim=1)
+                for j in range(len(p0)):
+                    pos_c = (p0[j] > 0.3).nonzero(as_tuple=True)[0]
+                    if len(pos_c) > 0:
+                        target_cls[j] = pos_c[torch.randint(0, len(pos_c), (1,)).item()]
 
         s = s_det.detach().requires_grad_(True)
         logits_ag = agent(s)
@@ -123,7 +135,9 @@ def compute_gradient_alignment(G, E, blackbox, agent, loader, mode, max_samples,
         grad_bb = torch.autograd.grad(out_bb, s2)[0]
 
         cos = F.cosine_similarity(grad_ag, grad_bb, dim=1)
+        cos_mask = F.cosine_similarity(grad_ag * infer_mask, grad_bb * infer_mask, dim=1)
         cos_list.append(cos.detach().cpu())
+        cos_mask_list.append(cos_mask.detach().cpu())
         norm_ag_list.append(grad_ag.detach().norm(dim=1).cpu())
         norm_bb_list.append(grad_bb.detach().norm(dim=1).cpu())
 
@@ -131,6 +145,7 @@ def compute_gradient_alignment(G, E, blackbox, agent, loader, mode, max_samples,
         return {}
     return {
         "grad_cosine": torch.cat(cos_list).mean().item(),
+        "grad_cosine_masked": torch.cat(cos_mask_list).mean().item(),
         "grad_norm_agent": torch.cat(norm_ag_list).mean().item(),
         "grad_norm_blackbox": torch.cat(norm_bb_list).mean().item(),
     }
@@ -160,8 +175,7 @@ def main():
     G, E, sg2_args = load_ge_from_checkpoint(sg2_ckpt, device)
     blackbox = ClassifierKL(blackbox_ckpt, mode=mode).to(device).eval()
 
-    agent = StyleSpaceAgent(ck["style_dim"], ck["num_classes"]).to(device).eval()
-    agent.load_state_dict(ck["agent"])
+    agent = load_agent_from_checkpoint(ck, device)
 
     files = list_images(args.data, args.csv_path_col, args.csv_filter, args.csv_root)
     ds = XrayDataset(files, sg2_args["img_res"], sg2_args["img_channels"])
@@ -172,8 +186,10 @@ def main():
         for imgs in loader:
             imgs = imgs.to(device)
             ws, _ = E(imgs)
-            s = G.synthesis.styles_to_vector(G.synthesis.compute_styles(ws))
-            logits_bb = blackbox.net(blackbox._prep(imgs))
+            styles = G.synthesis.compute_styles(ws)
+            s = G.synthesis.styles_to_vector(styles)
+            rec = G.synthesis.render(styles, noise_mode="const")
+            logits_bb = blackbox.net(blackbox._prep(rec))
             p_bb = torch.softmax(logits_bb, dim=1) if mode == "softmax" else torch.sigmoid(logits_bb)
             logits_ag = agent(s)
             all_logits_ag.append(logits_ag.cpu())
@@ -187,7 +203,9 @@ def main():
 
     if args.grad_samples > 0:
         grad_loader = DataLoader(ds, batch_size=min(args.batch, 8), shuffle=False, num_workers=2)
-        metrics.update(compute_gradient_alignment(G, E, blackbox, agent, grad_loader, mode, args.grad_samples, device))
+        metrics.update(compute_gradient_alignment(
+            G, E, blackbox, agent, grad_loader, mode, args.grad_samples, device, min_res=ck.get("min_res", 16)
+        ))
 
     print("=== Kết quả đánh giá StyleSpaceAgent ===")
     for k, v in metrics.items():

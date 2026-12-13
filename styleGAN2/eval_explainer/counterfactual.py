@@ -1,7 +1,7 @@
 import torch
 import torch.nn.functional as F
 
-from ..agent.agent import StyleSpaceAgent, build_layer_mask, load_ge_from_checkpoint
+from ..agent.agent import build_layer_mask, load_agent_from_checkpoint, load_ge_from_checkpoint
 
 CHEXPERT_LABELS = [
     "No Finding", "Enlarged Cardiomediastinum", "Cardiomegaly", "Lung Opacity",
@@ -33,9 +33,7 @@ def load_explainer(agent_ckpt=None, device="cpu", sg2_ckpt=None, use_ema=True, m
         mode = ck.get("mode", mode)
         blackbox_ckpt = ck.get("blackbox_ckpt")
         G, E, sg2_args = load_ge_from_checkpoint(sg2_path, device, use_ema=use_ema)
-        agent = StyleSpaceAgent(ck["style_dim"], ck["num_classes"]).to(device).eval()
-        agent.load_state_dict(ck["agent"])
-        agent.requires_grad_(False)
+        agent = load_agent_from_checkpoint(ck, device)
         return G, E, agent, mode, sg2_args, blackbox_ckpt
 
     if not sg2_ckpt:
@@ -75,6 +73,7 @@ def generate_counterfactual(
     noise_mode="const",
     blackbox=None,
     direct_blackbox=False,
+    early_stop_tol=0.02,
 ):
     if direct_blackbox and blackbox is None:
         raise ValueError("direct_blackbox=True yêu cầu truyền blackbox.")
@@ -98,6 +97,8 @@ def generate_counterfactual(
         p0 = torch.softmax(logits0, dim=1) if mode == "softmax" else torch.sigmoid(logits0)
 
     mask = build_layer_mask(G.synthesis, min_res=min_res, device=device)
+    if not direct_blackbox and hasattr(agent, "active_mask"):
+        mask = mask * agent.active_mask
 
     if isinstance(target_prob, (int, float)):
         t_prob = torch.full((x_in.shape[0],), float(target_prob), device=device)
@@ -115,6 +116,12 @@ def generate_counterfactual(
         for _ in range(steps):
             s = s0 + delta * mask
             logits = _predict_logits(G, base_styles, s, agent, blackbox, direct_blackbox, noise_mode)
+
+            if early_stop_tol > 0:
+                with torch.no_grad():
+                    cur_p = torch.softmax(logits, dim=1)[:, target_idx] if mode == "softmax" else torch.sigmoid(logits[:, target_idx])
+                    if (cur_p - t_prob).abs().max().item() < early_stop_tol:
+                        break
 
             if mode == "softmax":
                 p_other0 = p0[:, other_cols]
