@@ -42,6 +42,7 @@ def main(argv=None):
     p.add_argument("--l2-weight", type=float, default=0.01)
     p.add_argument("--preserve-other-weight", type=float, default=0.1)
     p.add_argument("--noise-mode", default="const", choices=["const", "random"])
+    p.add_argument("--early-stop-tol", type=float, default=0.02, help="Ngưỡng dừng sớm khi |p - target_prob| < tol (<= 0 để tắt)")
     p.add_argument("--no-ema", action="store_true")
     p.add_argument("--out-dir", default="vis_explainer")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -88,6 +89,7 @@ def main(argv=None):
         preserve_other_weight=a.preserve_other_weight,
         noise_mode=a.noise_mode,
         direct_blackbox=a.direct_blackbox,
+        early_stop_tol=a.early_stop_tol,
     )
 
     rows = []
