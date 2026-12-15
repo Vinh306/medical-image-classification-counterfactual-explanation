@@ -67,3 +67,30 @@ def frechet_distance(mu1, s1, mu2, s2, eps = 1e-6):
 
 def fid_from_features(real_feats, fake_feats):
     return frechet_distance(*activation_stats(real_feats), *activation_stats(fake_feats))
+
+
+def compute_psnr(x_m11, rec_m11):
+    x01 = (x_m11.float().clamp(-1, 1) + 1.0) * 0.5
+    r01 = (rec_m11.float().clamp(-1, 1) + 1.0) * 0.5
+    mse = (r01 - x01).square().mean(dim=(1, 2, 3)).clamp_min(1e-10)
+    return -10.0 * torch.log10(mse)
+
+
+def build_lpips_net(net="alex", device=DEVICE):
+    try:
+        import lpips
+    except ImportError as e:
+        raise SystemExit("Thiếu gói lpips. Cài bằng `pip install lpips` hoặc bỏ cờ `--lpips`.") from e
+    m = lpips.LPIPS(net=net, verbose=False).to(device).eval()
+    m.requires_grad_(False)
+    return m
+
+
+@torch.no_grad()
+def compute_lpips(lpips_net, x_m11, rec_m11):
+    a = x_m11.float().clamp(-1, 1)
+    b = rec_m11.float().clamp(-1, 1)
+    if a.shape[1] == 1:
+        a, b = a.repeat(1, 3, 1, 1), b.repeat(1, 3, 1, 1)
+    return lpips_net(a, b).flatten()
+

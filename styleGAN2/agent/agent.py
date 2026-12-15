@@ -90,21 +90,23 @@ class StyleSpaceAgent(nn.Module):
 
 
 class SparseFeatureAgent(nn.Module):
-    def __init__(self, style_dim, num_classes, feat_dim=1024, bottleneck_dim=256, dropout=0.1, softplus_beta=5.0):
+    def __init__(self, style_dim, num_classes, feat_dim=1024, bottleneck_dim=256, dropout=0.1, softplus_beta=5.0,
+                 use_cap=False, bottleneck_depth=1):
         super().__init__()
         self.register_buffer("s_mean", torch.zeros(style_dim))
         self.register_buffer("s_scale", torch.ones(style_dim))
         self.register_buffer("active_mask", torch.ones(style_dim))
+        self.register_buffer("h_max", torch.ones(feat_dim))  # trần mềm cho từng chiều đặc trưng (khi use_cap)
         self.softplus_beta = softplus_beta
+        self.use_cap = use_cap
 
         self.lin = nn.Linear(style_dim, feat_dim)
-        self.bottleneck = nn.Sequential(
-            nn.Linear(style_dim, bottleneck_dim),
-            nn.LayerNorm(bottleneck_dim),
-            nn.SiLU(),
-            nn.Dropout(dropout),
-            nn.Linear(bottleneck_dim, feat_dim),
-        )
+        # bottleneck_depth=1 cho state_dict giống hệt bản cũ (chỉ số lớp 0, 1, 4)
+        layers = [nn.Linear(style_dim, bottleneck_dim), nn.LayerNorm(bottleneck_dim), nn.SiLU(), nn.Dropout(dropout)]
+        for _ in range(bottleneck_depth - 1):
+            layers += [nn.Linear(bottleneck_dim, bottleneck_dim), nn.LayerNorm(bottleneck_dim), nn.SiLU(), nn.Dropout(dropout)]
+        layers += [nn.Linear(bottleneck_dim, feat_dim)]
+        self.bottleneck = nn.Sequential(*layers)
         self.head = nn.Linear(feat_dim, num_classes)
         self.head.requires_grad_(False)
 
@@ -112,6 +114,12 @@ class SparseFeatureAgent(nn.Module):
         self.s_mean.copy_(mean)
         self.active_mask.copy_((std > active_thresh).float())
         self.s_scale.copy_(std.clamp_min(min_scale))
+
+    def set_h_cap(self, h_max):
+        """Chặn mềm đặc trưng: h = h_max * tanh(softplus / h_max). Ngăn logit của agent phình vô hạn khi ngoại suy,
+        trong khi đặc trưng DenseNet thật bão hòa."""
+        self.h_max.copy_(h_max.clamp_min(1e-3))
+        self.use_cap = True
 
     def set_frozen_head(self, classifier_layer):
         with torch.no_grad():
@@ -125,6 +133,8 @@ class SparseFeatureAgent(nn.Module):
     def forward_with_features(self, s):
         x = ((s - self.s_mean) / self.s_scale) * self.active_mask
         h_hat = F.softplus(self.lin(x) + self.bottleneck(x), beta=self.softplus_beta)
+        if self.use_cap:
+            h_hat = self.h_max * torch.tanh(h_hat / self.h_max)
         logits = self.head(h_hat)
         return logits, h_hat
 
@@ -150,9 +160,14 @@ def load_agent_from_checkpoint(ck, device):
             feat_dim=ck.get("feat_dim", 1024),
             bottleneck_dim=ck.get("bottleneck_dim", 256),
             softplus_beta=ck.get("softplus_beta", 5.0),
+            use_cap=ck.get("use_cap", False),
+            bottleneck_depth=ck.get("bottleneck_depth", 1),
         ).to(device).eval()
     else:
         agent = StyleSpaceAgent(ck["style_dim"], ck["num_classes"]).to(device).eval()
-    agent.load_state_dict(ck["agent"])
+    sd = dict(ck["agent"])
+    if hasattr(agent, "h_max") and "h_max" not in sd:  # checkpoint cũ chưa có trần đặc trưng
+        sd["h_max"] = agent.h_max.detach().cpu().clone()
+    agent.load_state_dict(sd)
     agent.requires_grad_(False)
     return agent

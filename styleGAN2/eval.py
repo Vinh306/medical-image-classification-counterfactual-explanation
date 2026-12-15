@@ -69,14 +69,6 @@ def fid_from_features(real_feats, fake_feats):
     return frechet_distance(*activation_stats(real_feats), *activation_stats(fake_feats))
 
 
-def _gaussian_window(channels, win_size=11, sigma=1.5, device="cpu", dtype=torch.float32):
-    coords = torch.arange(win_size, device=device, dtype=dtype) - win_size // 2
-    g = torch.exp(-(coords ** 2) / (2.0 * sigma ** 2))
-    g = g / g.sum()
-    w2d = torch.outer(g, g).view(1, 1, win_size, win_size)
-    return w2d.repeat(channels, 1, 1, 1)
-
-
 def compute_psnr(x_m11, rec_m11):
     x01 = (x_m11.float().clamp(-1, 1) + 1.0) * 0.5
     r01 = (rec_m11.float().clamp(-1, 1) + 1.0) * 0.5
@@ -84,45 +76,20 @@ def compute_psnr(x_m11, rec_m11):
     return -10.0 * torch.log10(mse)
 
 
-def compute_ssim(x_m11, rec_m11, win_size=11, sigma=1.5):
-    x01 = (x_m11.float().clamp(-1, 1) + 1.0) * 0.5
-    r01 = (rec_m11.float().clamp(-1, 1) + 1.0) * 0.5
-    c = x01.shape[1]
-    win = _gaussian_window(c, win_size, sigma, device=x01.device, dtype=x01.dtype)
-    pad = win_size // 2
-    mu_x = F.conv2d(x01, win, padding=pad, groups=c)
-    mu_r = F.conv2d(r01, win, padding=pad, groups=c)
-    mu_x2, mu_r2, mu_xr = mu_x * mu_x, mu_r * mu_r, mu_x * mu_r
-    sig_x2 = F.conv2d(x01 * x01, win, padding=pad, groups=c) - mu_x2
-    sig_r2 = F.conv2d(r01 * r01, win, padding=pad, groups=c) - mu_r2
-    sig_xr = F.conv2d(x01 * r01, win, padding=pad, groups=c) - mu_xr
-    c1, c2 = 0.01 ** 2, 0.03 ** 2
-    num = (2.0 * mu_xr + c1) * (2.0 * sig_xr + c2)
-    den = (mu_x2 + mu_r2 + c1) * (sig_x2 + sig_r2 + c2)
-    return (num / den).mean(dim=(1, 2, 3))
-
-
 @torch.no_grad()
 def eval_classifier_consistency(blackbox, x_m11, rec_m11):
     logits_x = blackbox.net(blackbox._prep(x_m11))
     logits_r = blackbox.net(blackbox._prep(rec_m11.clamp(-1, 1)))
     if blackbox.mode == "softmax":
-        px = F.softmax(logits_x, dim=1)
-        pr = F.softmax(logits_r, dim=1)
-        kl = (px * (F.log_softmax(logits_x, dim=1) - F.log_softmax(logits_r, dim=1))).sum(dim=1)
         agree = (logits_r.argmax(1) == logits_x.argmax(1)).float()
         exact = agree
     else:
         px = torch.sigmoid(logits_x)
         pr = torch.sigmoid(logits_r)
-        bce = F.binary_cross_entropy_with_logits(logits_r, px, reduction="none")
-        ent = F.binary_cross_entropy_with_logits(logits_x, px, reduction="none")
-        kl = (bce - ent).mean(dim=1)
         match = (pr > 0.5) == (px > 0.5)
         agree = match.float().mean(dim=1)
         exact = match.all(dim=1).float()
-    prob_l1 = (pr - px).abs().mean(dim=1)
-    return kl, agree, exact, prob_l1
+    return agree, exact
 
 
 def load_models(ckpt_path, device, use_ema=True, overrides=None):
@@ -206,8 +173,8 @@ def main(argv=None):
                         pin_memory=device.type == "cuda")
 
     real_feats, rec_feats = [], []
-    l1_sum = psnr_sum = ssim_sum = lpips_sum = 0.0
-    kl_sum = agree_sum = exact_sum = prob_l1_sum = 0.0
+    l1_sum = psnr_sum = lpips_sum = 0.0
+    agree_sum = exact_sum = 0.0
     n_real = 0
 
     for x in loader:
@@ -217,15 +184,12 @@ def main(argv=None):
         rec_feats.append(inception_features(fid_net, rec).cpu())
         l1_sum += (rec - x).abs().sum().item()
         psnr_sum += compute_psnr(x, rec).sum().item()
-        ssim_sum += compute_ssim(x, rec).sum().item()
         if lpips_net is not None:
             lpips_sum += lpips_net(x, rec.clamp(-1, 1)).sum().item()
         if blackbox is not None:
-            kl, agree, exact, prob_l1 = eval_classifier_consistency(blackbox, x, rec)
-            kl_sum += kl.sum().item()
+            agree, exact = eval_classifier_consistency(blackbox, x, rec)
             agree_sum += agree.sum().item()
             exact_sum += exact.sum().item()
-            prob_l1_sum += prob_l1.sum().item()
         n_real += x.shape[0]
     real_feats = torch.cat(real_feats).numpy().astype(np.float64)
     rec_feats = torch.cat(rec_feats).numpy().astype(np.float64)
@@ -252,7 +216,6 @@ def main(argv=None):
         "FID_rec": fid_from_features(real_feats, rec_feats),
         "L1_rec": l1_sum / (n_real * img_channels * img_res * img_res),
         "PSNR_rec": psnr_sum / n_real,
-        "SSIM_rec": ssim_sum / n_real,
     }
     if lpips_net is not None:
         results["LPIPS_rec"] = lpips_sum / n_real
@@ -260,9 +223,7 @@ def main(argv=None):
         results.update({
             "blackbox_ckpt": a.blackbox_ckpt,
             "blackbox_mode": a.mode,
-            "KL_rec": kl_sum / n_real,
             "Label_agree": agree_sum / n_real,
-            "Prob_L1_rec": prob_l1_sum / n_real,
         })
         if a.mode == "bernoulli":
             results["Exact_match"] = exact_sum / n_real
