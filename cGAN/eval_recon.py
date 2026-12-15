@@ -22,17 +22,20 @@ def evaluate_reconstruction(df, X, f, lpips_net, bs, num_workers):
     for x01, _ in loader:
         x01 = x01.to(DEVICE)
         x_m11 = x01 * 2.0 - 1.0
-        fx = f(x01)
+        logits_x = f.forward_all_logits(x01)
+        fx = torch.sigmoid(logits_x[:, f.k])
         bin_x = to_bin(fx)
         rec_m11 = X(x_m11, bin_x).clamp(-1.0, 1.0)
         rec01 = (rec_m11 + 1.0) * 0.5
-        f_rec = f(rec01)
+        logits_r = f.forward_all_logits(rec01)
+
+        match = (torch.sigmoid(logits_r) > 0.5) == (torch.sigmoid(logits_x) > 0.5)
+        agree_sum += match.float().mean(dim=1).sum().item()
 
         l1_sum += (rec_m11 - x_m11).abs().sum().item()
         psnr_sum += compute_psnr(x_m11, rec_m11).sum().item()
         if lpips_net is not None:
             lpips_sum += compute_lpips(lpips_net, x_m11, rec_m11).sum().item()
-        agree_sum += ((f_rec > 0.5) == (fx > 0.5)).float().sum().item()
 
         n_real += x01.shape[0]
         total_pixels += x01.numel()

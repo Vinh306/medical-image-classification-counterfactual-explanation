@@ -82,14 +82,12 @@ def eval_classifier_consistency(blackbox, x_m11, rec_m11):
     logits_r = blackbox.net(blackbox._prep(rec_m11.clamp(-1, 1)))
     if blackbox.mode == "softmax":
         agree = (logits_r.argmax(1) == logits_x.argmax(1)).float()
-        exact = agree
     else:
         px = torch.sigmoid(logits_x)
         pr = torch.sigmoid(logits_r)
         match = (pr > 0.5) == (px > 0.5)
         agree = match.float().mean(dim=1)
-        exact = match.all(dim=1).float()
-    return agree, exact
+    return agree
 
 
 def load_models(ckpt_path, device, use_ema=True, overrides=None):
@@ -174,7 +172,7 @@ def main(argv=None):
 
     real_feats, rec_feats = [], []
     l1_sum = psnr_sum = lpips_sum = 0.0
-    agree_sum = exact_sum = 0.0
+    agree_sum = 0.0
     n_real = 0
 
     for x in loader:
@@ -187,9 +185,8 @@ def main(argv=None):
         if lpips_net is not None:
             lpips_sum += lpips_net(x, rec.clamp(-1, 1)).sum().item()
         if blackbox is not None:
-            agree, exact = eval_classifier_consistency(blackbox, x, rec)
+            agree = eval_classifier_consistency(blackbox, x, rec)
             agree_sum += agree.sum().item()
-            exact_sum += exact.sum().item()
         n_real += x.shape[0]
     real_feats = torch.cat(real_feats).numpy().astype(np.float64)
     rec_feats = torch.cat(rec_feats).numpy().astype(np.float64)
@@ -225,8 +222,6 @@ def main(argv=None):
             "blackbox_mode": a.mode,
             "Label_agree": agree_sum / n_real,
         })
-        if a.mode == "bernoulli":
-            results["Exact_match"] = exact_sum / n_real
 
     print(json.dumps(results, indent=2, ensure_ascii=False))
     if a.out_json:

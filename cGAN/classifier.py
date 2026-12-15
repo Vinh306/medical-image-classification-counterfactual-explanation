@@ -27,9 +27,12 @@ class TargetClassifier(nn.Module):
     def train(self, mode = True):
         return super().train(False) # không bật train mode
 
-    def forward(self, x01):
+    def forward_all_logits(self, x01):
         x = (x01.repeat(1, 3, 1, 1) - self.mean) / self.std
-        return torch.sigmoid(self.backbone(x)[:, self.k])
+        return self.backbone(x)
+
+    def forward(self, x01):
+        return torch.sigmoid(self.forward_all_logits(x01)[:, self.k])
 
 
 def load_target_classifier(ckpt_path, target= "covid19", device=DEVICE):
