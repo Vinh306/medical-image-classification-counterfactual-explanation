@@ -262,18 +262,21 @@ def _fmean(x):
 
 
 def traj_metrics(gain_ag, belief_ag, gain_bb):
-    eff = _fmean(gain_ag) / max(_fmean(gain_bb), 1e-6)       # hiệu suất so với blackbox dẫn đường
-    infl = _fmean(belief_ag) / max(_fmean(gain_ag), 1e-3)    # độ tự tin quá mức (1 = chuẩn)
-    pos = (gain_ag > 0).float().mean().item()                            # tỉ lệ mẫu đi đúng chiều
+    eff = _fmean(gain_ag) / max(_fmean(gain_bb), 1e-6) # hiệu suất so với blackbox dẫn đường
+    infl = _fmean(belief_ag) / max(_fmean(gain_ag), 1e-3) # độ tự tin quá mức (1 = chuẩn)
+    pos = (gain_ag > 0).float().mean().item() # tỉ lệ mẫu đi đúng chiều
     return eff, infl, pos
 
 
 def grad_match_loss(grad_ag, g_bb, mask, lw_norm, lw_sign):
     ga, gb = grad_ag * mask, g_bb.float() * mask
     cos = F.cosine_similarity(ga, gb, dim=1)
-    log_ratio = ga.norm(dim=1).clamp_min(1e-6).log() - gb.norm(dim=1).clamp_min(1e-6).log()
+    # Dùng sqrt(x + eps) thay cho norm()/sqrt(): đạo hàm của norm/sqrt tại 0 là NaN và sẽ làm hỏng toàn bộ trọng số
+    na = (ga.pow(2).sum(dim=1) + 1e-12).sqrt()
+    nb = (gb.pow(2).sum(dim=1) + 1e-12).sqrt()
+    log_ratio = na.log() - nb.log()
     n_active = mask.sum().clamp_min(1.0)
-    scale = (ga.pow(2).sum(dim=1, keepdim=True) / n_active).sqrt().clamp_min(1e-8)
+    scale = ((ga.pow(2).sum(dim=1, keepdim=True) + 1e-12) / n_active).sqrt()
     gb_abs = gb.abs().sum(dim=1).clamp_min(1e-8)
     eff_soft = (gb * torch.tanh(3.0 * ga / scale)).sum(dim=1) / gb_abs
     loss = (1.0 - cos).mean() + lw_norm * log_ratio.square().mean() + lw_sign * (1.0 - eff_soft).mean()
@@ -549,6 +552,7 @@ def main():
         tr_kl = tr_feat = tr_logit = tr_grad = tr_gcos = tr_glr = tr_geff = 0.0
         n_seen = 0
         n_skipped = 0
+        dbg = {"n": 0}
         grad_iter = iter(grad_loader) if grad_loader is not None else None
 
         for s_b, p_b, h_b in train_loader:
@@ -557,6 +561,7 @@ def main():
                 n_skipped += 1  # NaN/inf làm binary_cross_entropy kích hoạt device-side assert
                 continue
             logits, h_hat = agent.forward_with_features(s_b)
+            gstats = None
 
             if args.mode == "softmax":
                 kl = (p_b * (p_b.clamp_min(1e-7).log() - F.log_softmax(logits, dim=1))).sum(dim=1).mean()
@@ -586,25 +591,47 @@ def main():
                 grad_ag = torch.autograd.grad(logits_g[row_idx, c_g].sum(), s_g, create_graph=True)[0]
                 loss_grad, g_cos, g_lr, g_eff = grad_match_loss(grad_ag, g_bb, infer_mask, args.lw_gnorm, args.lw_gsign)
                 loss = loss + args.lw_grad * loss_grad
-                tr_grad += loss_grad.item() * len(s_b)
-                tr_gcos += g_cos.item() * len(s_b)
-                tr_glr += g_lr.item() * len(s_b)
-                tr_geff += g_eff.item() * len(s_b)
+                gstats = (loss_grad.item(), g_cos.item(), g_lr.item(), g_eff.item())
+
+            def _report(tag, gn=float("nan")):
+                if dbg["n"] < 5:  # chỉ in vài lần đầu để biết thành phần nào hỏng
+                    dbg["n"] += 1
+                    log(f"[NaN] {tag}: kl={kl.item():.4g} feat={loss_feat.item():.4g} logit={loss_logit.item():.4g} "
+                        f"grad_loss={(gstats[0] if gstats else float('nan')):.4g} gnorm={gn:.4g} "
+                        f"max|s|={s_b.abs().max().item():.3g} max|h|={h_b.abs().max().item():.3g} max|p|={p_b.abs().max().item():.3g}")
 
             if not torch.isfinite(loss):
                 n_skipped += 1
+                _report("loss không hữu hạn")
                 opt.zero_grad(set_to_none=True)
                 continue
             opt.zero_grad(set_to_none=True)
             loss.backward()
-            if args.clip > 0:
-                torch.nn.utils.clip_grad_norm_(trainable_params, args.clip)
+            # Kiểm tra gradient TRƯỚC khi cập nhật: loss hữu hạn vẫn có thể cho gradient NaN, và một bước như vậy
+            # làm toàn bộ trọng số thành NaN (khi đó mọi batch sau đều bị bỏ)
+            gnorm = torch.nn.utils.clip_grad_norm_(trainable_params, args.clip if args.clip > 0 else float("inf"))
+            if not torch.isfinite(gnorm):
+                n_skipped += 1
+                _report("gradient không hữu hạn", float(gnorm))
+                opt.zero_grad(set_to_none=True)
+                continue
             opt.step()
+            if gstats is not None:
+                tr_grad += gstats[0] * len(s_b)
+                tr_gcos += gstats[1] * len(s_b)
+                tr_glr += gstats[2] * len(s_b)
+                tr_geff += gstats[3] * len(s_b)
             tr_kl += kl.item() * len(s_b)
             tr_feat += loss_feat.item() * len(s_b)
             tr_logit += loss_logit.item() * len(s_b)
             n_seen += len(s_b)
         sched.step()
+
+        if n_seen == 0:
+            raise RuntimeError(f"Epoch {ep}: mọi batch đều bị bỏ vì không hữu hạn (skipped={n_skipped}). "
+                               f"Dừng để không lưu checkpoint hỏng; xem các dòng [NaN] ở trên.")
+        if not all(bool(torch.isfinite(p_).all()) for p_ in agent.parameters()):
+            raise RuntimeError(f"Epoch {ep}: trọng số agent chứa NaN/inf. Không lưu checkpoint.")
 
         agent.eval()
         val_kl, val_feat, agree, total = 0.0, 0.0, 0.0, 0
