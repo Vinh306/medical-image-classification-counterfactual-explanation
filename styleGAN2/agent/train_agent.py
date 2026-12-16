@@ -128,6 +128,9 @@ def collect_stylespace_dataset(G, E, blackbox, loader, n_syn, n_mix, mode, devic
     )
 
 
+_CFG = {"max_delta": None}
+
+
 def _probs(logits, mode):
     return torch.softmax(logits, dim=1) if mode == "softmax" else torch.sigmoid(logits)
 
@@ -163,7 +166,9 @@ def _agent_grad(agent, s_t, c, idx):
 
 
 def rollout_and_label(G, blackbox, ws_all, base_idx, mask, n_steps, lr, record_every, mode, device,
-                      num_classes, agent=None, batch=8, grad_every=1, focus=None, focus_prob=0.5):
+                      num_classes, agent=None, batch=8, grad_every=1, focus=None, focus_prob=0.5, max_delta=None):
+    if max_delta is None:
+        max_delta = _CFG["max_delta"]
     S, H, P, GM, C, GR = [], [], [], [], [], []
     for i in range(0, len(base_idx), batch):
         ws_b = ws_all[base_idx[i:i + batch]].to(device)
@@ -201,13 +206,25 @@ def rollout_and_label(G, blackbox, ws_all, base_idx, mask, n_steps, lr, record_e
                 rec_idx += 1
             delta.grad = -(sign * drive) * mask
             opt.step()
+            if max_delta:
+                delta.data.clamp_(-max_delta, max_delta)  # vùng tin cậy: tránh s quá xa làm G tràn số (NaN)
 
-    S_all, gm = torch.cat(S, 0), torch.cat(GM, 0)
-    S_g = S_all if bool(gm.all()) else S_all[gm]
-    return S_all, torch.cat(H, 0), torch.cat(P, 0), S_g, torch.cat(C, 0), torch.cat(GR, 0)
+    S_all, H_all, P_all = torch.cat(S, 0), torch.cat(H, 0), torch.cat(P, 0)
+    gm, C_all, GR_all = torch.cat(GM, 0), torch.cat(C, 0), torch.cat(GR, 0)
+    ok = torch.isfinite(H_all).all(1) & torch.isfinite(P_all).all(1) & torch.isfinite(S_all).all(1)
+    ok_g = ok[gm] & torch.isfinite(GR_all).all(1)
+    if bool(ok.all()) and bool(ok_g.all()):
+        S_g = S_all if bool(gm.all()) else S_all[gm]
+        return S_all, H_all, P_all, S_g, C_all, GR_all
+    print(f"  [cảnh báo] bỏ {int((~ok).sum())}/{len(ok)} điểm giá trị và {int((~ok_g).sum())}/{len(ok_g)} điểm gradient "
+          f"không hữu hạn (NaN/inf).", flush=True)
+    S_g = S_all[gm][ok_g]
+    return S_all[ok], H_all[ok], P_all[ok], S_g, C_all[ok_g], GR_all[ok_g]
 
 
-def trajectory_eval(G, blackbox, agent, ws, cs, signs, mask, n_steps, lr, device, batch=8):
+def trajectory_eval(G, blackbox, agent, ws, cs, signs, mask, n_steps, lr, device, batch=8, max_delta=None):
+    if max_delta is None:
+        max_delta = _CFG["max_delta"]
     gains, beliefs = [], []
     for i in range(0, len(ws), batch):
         ws_b = ws[i:i + batch].to(device)
@@ -227,6 +244,8 @@ def trajectory_eval(G, blackbox, agent, ws, cs, signs, mask, n_steps, lr, device
                 drive = _agent_grad(agent, s_t, c, idx)
             delta.grad = -(sign * drive) * mask
             opt.step()
+            if max_delta:
+                delta.data.clamp_(-max_delta, max_delta)  # vùng tin cậy: tránh s quá xa làm G tràn số (NaN)
         s_T = s0 + delta.detach() * mask
         _, lg0, _ = query_teacher(G, blackbox, s0, base_styles, c, need_grad=False)
         _, lgT, _ = query_teacher(G, blackbox, s_T, base_styles, c, need_grad=False)
@@ -237,10 +256,15 @@ def trajectory_eval(G, blackbox, agent, ws, cs, signs, mask, n_steps, lr, device
     return torch.cat(gains), (torch.cat(beliefs) if beliefs else None)
 
 
+def _fmean(x):
+    x = x[torch.isfinite(x)]
+    return x.mean().item() if len(x) else float("nan")
+
+
 def traj_metrics(gain_ag, belief_ag, gain_bb):
-    eff = gain_ag.mean().item() / max(gain_bb.mean().item(), 1e-6) # hiệu suất so với blackbox dẫn đường
-    infl = belief_ag.mean().item() / max(gain_ag.mean().item(), 1e-3) # độ tự tin quá mức (1 = chuẩn)
-    pos = (gain_ag > 0).float().mean().item() # tỉ lệ mẫu đi đúng chiều
+    eff = _fmean(gain_ag) / max(_fmean(gain_bb), 1e-6)       # hiệu suất so với blackbox dẫn đường
+    infl = _fmean(belief_ag) / max(_fmean(gain_ag), 1e-3)    # độ tự tin quá mức (1 = chuẩn)
+    pos = (gain_ag > 0).float().mean().item()                            # tỉ lệ mẫu đi đúng chiều
     return eff, infl, pos
 
 
@@ -292,6 +316,8 @@ def main():
     p.add_argument("--n-syn", type=int, default=4000)
     p.add_argument("--n-mix", type=int, default=4000)
     p.add_argument("--n-grad", type=int, default=None, help="(bỏ qua, giữ để tương thích notebook cũ)")
+    p.add_argument("--max-delta", type=float, default=1.5, help="Chặn |delta| mỗi tọa độ trong mọi rollout (0 = tắt)")
+    p.add_argument("--cache-path", default=None, help="Lưu/nạp dữ liệu sau bước thu thập và rollout teacher (đặt NGOÀI thư mục đồng bộ Hub)")
     # Kiến trúc
     p.add_argument("--bottleneck-dim", type=int, default=512)
     p.add_argument("--bottleneck-depth", type=int, default=2, help="Số lớp ẩn của nhánh phi tuyến")
@@ -338,6 +364,7 @@ def main():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = p.parse_args()
+    _CFG["max_delta"] = args.max_delta if args.max_delta > 0 else None
 
     torch.manual_seed(args.seed)
     if torch.cuda.is_available():
@@ -363,10 +390,21 @@ def main():
     ds = XrayDataset(files, sg2_args["img_res"], sg2_args["img_channels"])
     loader = DataLoader(ds, batch_size=32, shuffle=False, num_workers=2)
 
-    log("Đang trích xuất StyleSpace, đặc trưng 1024-d và nhãn mềm từ ảnh render G(s)...")
-    (S_tr, P_tr, H_tr, S_val, P_val, H_val, s_mean, s_std, ws_tr_all, ws_val) = collect_stylespace_dataset(
-        G, E, blackbox, loader, args.n_syn, args.n_mix, args.mode, device
-    )
+    cache = None
+    if args.cache_path and os.path.isfile(args.cache_path):
+        log(f"Nạp cache dữ liệu từ {args.cache_path} (bỏ qua bước thu thập và rollout teacher)...")
+        cache = torch.load(args.cache_path, map_location="cpu", weights_only=False)
+
+    if cache is None:
+        log("Đang trích xuất StyleSpace, đặc trưng 1024-d và nhãn mềm từ ảnh render G(s)...")
+        (S_tr, P_tr, H_tr, S_val, P_val, H_val, s_mean, s_std, ws_tr_all, ws_val) = collect_stylespace_dataset(
+            G, E, blackbox, loader, args.n_syn, args.n_mix, args.mode, device
+        )
+    else:
+        S_tr, P_tr, H_tr = cache["S_tr"], cache["P_tr"], cache["H_tr"]
+        S_val, P_val, H_val = cache["S_val"], cache["P_val"], cache["H_val"]
+        s_mean, s_std = cache["s_mean"], cache["s_std"]
+        ws_tr_all, ws_val = cache["ws_tr_all"], cache["ws_val"]
 
     feat_dim = H_tr.shape[1]
     num_classes = P_tr.shape[1]
@@ -387,43 +425,67 @@ def main():
 
     use_grad = args.lw_grad > 0 and args.n_roll > 0
     S_g = C_g = G_g = None
-    val_grad_loader = None
-    if use_grad:
-        n_base = min(args.n_roll, len(ws_tr_all))
-        log(f"Rollout teacher: {n_base} điểm gốc x {args.roll_steps} bước (ghi mỗi {args.roll_every} bước, gradient thật ở mọi điểm)...")
-        base = torch.randperm(len(ws_tr_all))[:args.n_roll]
-        S_n, H_n, P_n, S_g, C_g, G_g = rollout_and_label(
-            G, blackbox, ws_tr_all, base, infer_mask, args.roll_steps, args.roll_lr, args.roll_every,
-            args.mode, device, num_classes, agent=None, batch=args.roll_batch, focus=focus, focus_prob=args.focus_prob,
-        )
-        S_tr, P_tr, H_tr = torch.cat([S_tr, S_n]), torch.cat([P_tr, P_n]), torch.cat([H_tr, H_n])
-        del S_n, H_n, P_n
-        log(f"  thêm {len(S_g)} điểm ngoài đa tạp (có gradient thật của blackbox).")
+    val_pack = None
+    n_ev = min(args.n_eval_traj, len(ws_val))
 
-        vb = torch.randperm(len(ws_val))[:args.n_val_roll]
-        S_v, H_v, _, S_vg, C_vg, G_vg = rollout_and_label(
-            G, blackbox, ws_val, vb, infer_mask, args.roll_steps, args.roll_lr, args.roll_every,
-            args.mode, device, num_classes, agent=None, batch=args.roll_batch,
-        )
-        # tập val teacher: mọi điểm đều có gradient nên H_v thẳng hàng với S_vg
-        val_grad_loader = DataLoader(TensorDataset(S_vg, C_vg, G_vg, H_v), batch_size=64, shuffle=False)
+    def save_cache():
+        if not args.cache_path:
+            return
+        os.makedirs(os.path.dirname(args.cache_path) or ".", exist_ok=True)
+        torch.save(dict(S_tr=S_tr, P_tr=P_tr, H_tr=H_tr, S_val=S_val, P_val=P_val, H_val=H_val,
+                        s_mean=s_mean, s_std=s_std, ws_tr_all=ws_tr_all, ws_val=ws_val,
+                        S_g=S_g, C_g=C_g, G_g=G_g, val_pack=val_pack,
+                        ev=(ev_ws, ev_c, ev_sign), gain_bb=gain_bb), args.cache_path + ".tmp")
+        os.replace(args.cache_path + ".tmp", args.cache_path)
+        log(f"Đã lưu cache dữ liệu tại {args.cache_path}")
+
+    if cache is None:
+        if use_grad:
+            n_base = min(args.n_roll, len(ws_tr_all))
+            log(f"Rollout teacher: {n_base} điểm gốc x {args.roll_steps} bước (ghi mỗi {args.roll_every} bước, gradient thật ở mọi điểm)...")
+            base = torch.randperm(len(ws_tr_all))[:args.n_roll]
+            S_n, H_n, P_n, S_g, C_g, G_g = rollout_and_label(
+                G, blackbox, ws_tr_all, base, infer_mask, args.roll_steps, args.roll_lr, args.roll_every,
+                args.mode, device, num_classes, agent=None, batch=args.roll_batch, focus=focus, focus_prob=args.focus_prob,
+            )
+            S_tr, P_tr, H_tr = torch.cat([S_tr, S_n]), torch.cat([P_tr, P_n]), torch.cat([H_tr, H_n])
+            del S_n, H_n, P_n
+            log(f"  thêm {len(S_g)} điểm ngoài đa tạp (có gradient thật của blackbox).")
+
+            vb = torch.randperm(len(ws_val))[:args.n_val_roll]
+            _, H_v, _, S_vg, C_vg, G_vg = rollout_and_label(
+                G, blackbox, ws_val, vb, infer_mask, args.roll_steps, args.roll_lr, args.roll_every,
+                args.mode, device, num_classes, agent=None, batch=args.roll_batch,
+            )
+            # tập val teacher: nếu không có điểm nào bị loại thì H_v thẳng hàng với S_vg
+            if len(H_v) == len(S_vg):
+                val_pack = (S_vg, C_vg, G_vg, H_v)
+            else:
+                log("  [cảnh báo] tập val teacher có điểm bị loại, bỏ qua val_gcos/val_geff.")
+
+        # Tập đánh giá quỹ đạo cố định (cùng lớp, cùng chiều) + mức tham chiếu khi blackbox dẫn đường
+        ev_idx = torch.randperm(len(ws_val))[:n_ev]
+        ev_ws = ws_val[ev_idx]
+        gen = torch.Generator().manual_seed(1234)
+        ev_c = torch.randint(0, num_classes, (n_ev,), generator=gen)
+        ev_sign = torch.randint(0, 2, (n_ev, 1), generator=gen).float() * 2.0 - 1.0
+        log(f"Đo mức tham chiếu: blackbox dẫn đường {args.eval_steps} bước trên {n_ev} mẫu...")
+        gain_bb, _ = trajectory_eval(G, blackbox, None, ev_ws, ev_c, ev_sign, infer_mask, args.eval_steps, args.roll_lr, device)
+        save_cache()
+    else:
+        S_g, C_g, G_g = cache["S_g"], cache["C_g"], cache["G_g"]
+        val_pack = cache["val_pack"]
+        ev_ws, ev_c, ev_sign = cache["ev"]
+        gain_bb = cache["gain_bb"]
+        cache = None
+    log(f"  tăng logit thật trung bình khi blackbox dẫn đường: {_fmean(gain_bb):.3f}")
+    val_grad_loader = DataLoader(TensorDataset(*val_pack), batch_size=64, shuffle=False) if val_pack is not None else None
 
     if not args.no_cap:
         k = int(args.cap_pct * (len(H_tr) - 1))
         h_cap = torch.sort(H_tr, dim=0).values[k] * args.cap_margin
         agent.set_h_cap(h_cap.to(device))
         log(f"Trần đặc trưng: trung vị h_max={h_cap.median().item():.3f}, lớn nhất={h_cap.max().item():.3f}")
-
-    # Tập đánh giá quỹ đạo cố định (cùng lớp, cùng chiều) + mức tham chiếu khi blackbox dẫn đường
-    n_ev = min(args.n_eval_traj, len(ws_val))
-    ev_idx = torch.randperm(len(ws_val))[:n_ev]
-    ev_ws = ws_val[ev_idx]
-    gen = torch.Generator().manual_seed(1234)
-    ev_c = torch.randint(0, num_classes, (n_ev,), generator=gen)
-    ev_sign = torch.randint(0, 2, (n_ev, 1), generator=gen).float() * 2.0 - 1.0
-    log(f"Đo mức tham chiếu: blackbox dẫn đường {args.eval_steps} bước trên {n_ev} mẫu...")
-    gain_bb, _ = trajectory_eval(G, blackbox, None, ev_ws, ev_c, ev_sign, infer_mask, args.eval_steps, args.roll_lr, device)
-    log(f"  tăng logit thật trung bình khi blackbox dẫn đường: {gain_bb.mean().item():.3f}")
 
     def make_loaders():
         tl = DataLoader(TensorDataset(S_tr, P_tr, H_tr), batch_size=args.batch, shuffle=True)
@@ -486,10 +548,14 @@ def main():
         agent.train()
         tr_kl = tr_feat = tr_logit = tr_grad = tr_gcos = tr_glr = tr_geff = 0.0
         n_seen = 0
+        n_skipped = 0
         grad_iter = iter(grad_loader) if grad_loader is not None else None
 
         for s_b, p_b, h_b in train_loader:
             s_b, p_b, h_b = s_b.to(device), p_b.to(device), h_b.to(device)
+            if not (torch.isfinite(p_b).all() and torch.isfinite(h_b).all() and torch.isfinite(s_b).all()):
+                n_skipped += 1  # NaN/inf làm binary_cross_entropy kích hoạt device-side assert
+                continue
             logits, h_hat = agent.forward_with_features(s_b)
 
             if args.mode == "softmax":
@@ -525,6 +591,10 @@ def main():
                 tr_glr += g_lr.item() * len(s_b)
                 tr_geff += g_eff.item() * len(s_b)
 
+            if not torch.isfinite(loss):
+                n_skipped += 1
+                opt.zero_grad(set_to_none=True)
+                continue
             opt.zero_grad(set_to_none=True)
             loss.backward()
             if args.clip > 0:
@@ -574,6 +644,7 @@ def main():
             + (f" | val_gcos={v_cos:.3f} | val_glogratio={v_lr:.3f} | val_logit_mae={v_mae:.3f}" if val_grad_loader is not None else "")
             + (f" | geff={tr_geff/n_seen:.3f} | val_geff={v_eff:.3f}" if grad_loader is not None else "")
             + f" | traj_eff={t_eff:.3f} | traj_infl={t_infl:.2f} | traj_pos={t_pos:.2f}"
+            + (f" | skipped={n_skipped}" if n_skipped else "")
         )
 
         meta = {

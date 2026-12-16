@@ -43,6 +43,7 @@ def main(argv=None):
     p.add_argument("--preserve-other-weight", type=float, default=0.1)
     p.add_argument("--noise-mode", default="const", choices=["const", "random"])
     p.add_argument("--early-stop-tol", type=float, default=0.02, help="Ngưỡng dừng sớm khi |p - target_prob| < tol (<= 0 để tắt)")
+    p.add_argument("--max-delta", type=float, default=None, help="Chặn |delta| mỗi tọa độ (nên khớp --max-delta lúc train agent)")
     p.add_argument("--no-ema", action="store_true")
     p.add_argument("--out-dir", default="vis_explainer")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -90,6 +91,7 @@ def main(argv=None):
         noise_mode=a.noise_mode,
         direct_blackbox=a.direct_blackbox,
         early_stop_tol=a.early_stop_tol,
+        max_delta=a.max_delta,
     )
 
     rows = []

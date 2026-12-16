@@ -1,5 +1,8 @@
+import math
+
 import torch
 import torch.nn.functional as F
+import torchvision.transforms.functional as TF
 
 from ..agent.agent import build_layer_mask, load_agent_from_checkpoint, load_ge_from_checkpoint
 
@@ -56,6 +59,21 @@ def _predict_logits(G, base_styles, s, agent, blackbox, direct_blackbox, noise_m
     return agent(s)
 
 
+def _random_aug(img):
+    """EOT: biến đổi ngẫu nhiên khả vi (blur, resize xuống rồi lên, nhiễu nhỏ, dịch nhỏ) trước khi vào blackbox."""
+    sigma = float(torch.empty(1).uniform_(0.5, 3.0))
+    k = int(2 * math.ceil(3 * sigma) + 1)
+    out = TF.gaussian_blur(img, [k, k], [sigma, sigma])
+    f = float(torch.empty(1).uniform_(0.5, 1.0))
+    if f < 0.99:
+        h, w = out.shape[-2:]
+        out = F.interpolate(out, scale_factor=f, mode="bilinear", antialias=True, align_corners=False)
+        out = F.interpolate(out, size=(h, w), mode="bilinear", align_corners=False)
+    out = out + 0.02 * torch.randn_like(out)
+    dx, dy = torch.randint(-4, 5, (2,)).tolist()
+    return torch.roll(out, shifts=(dy, dx), dims=(-2, -1))
+
+
 def generate_counterfactual(
     G,
     E,
@@ -74,11 +92,27 @@ def generate_counterfactual(
     blackbox=None,
     direct_blackbox=False,
     early_stop_tol=0.02,
+    eot=False,
+    residual=False,
+    calibrate_every=0,
+    max_delta=None,
 ):
+    """eot: tối ưu với blur/resize/nhiễu/dịch ngẫu nhiên để buộc thay đổi bền (cần direct_blackbox, nên tăng steps).
+    residual: ảnh đầu ra = x + G(s_cf) - G(s_0), giữ nguyên chi tiết ảnh gốc mà bản tái tạo làm mất (cần direct_blackbox).
+    calibrate_every (chế độ agent, cần blackbox): cứ mỗi N bước hỏi blackbox thật (chỉ forward) để cộng offset hiệu chuẩn
+    vào logit của agent, và chỉ dừng sớm khi blackbox thật xác nhận đã đạt mục tiêu. 0 = tắt.
+    max_delta: chặn |delta| mỗi tọa độ (nên bằng --max-delta lúc huấn luyện agent) để không đi ra ngoài miền agent đã học."""
     if direct_blackbox and blackbox is None:
         raise ValueError("direct_blackbox=True yêu cầu truyền blackbox.")
     if not direct_blackbox and agent is None:
         raise ValueError("Cần truyền agent khi direct_blackbox=False.")
+    if (eot or residual) and not direct_blackbox:
+        raise ValueError("eot/residual chỉ hỗ trợ direct_blackbox=True (agent được huấn luyện trên ảnh tái tạo).")
+
+    if calibrate_every > 0 and not direct_blackbox and blackbox is None:
+        raise ValueError("calibrate_every > 0 yêu cầu truyền blackbox.")
+    if direct_blackbox:
+        calibrate_every = 0
 
     device = x_m11.device
     g_channels = getattr(G.synthesis, "img_channels", x_m11.shape[1])
@@ -93,7 +127,30 @@ def generate_counterfactual(
         ws, _ = E(x_in)
         base_styles = [st.detach() for st in G.synthesis.compute_styles(ws)]
         s0 = G.synthesis.styles_to_vector(base_styles).detach()
-        logits0 = _predict_logits(G, base_styles, s0, agent, blackbox, direct_blackbox, noise_mode)
+        rec0 = G.synthesis.render(base_styles, noise_mode=noise_mode) if residual else None
+
+    def _img(s):
+        img = G.synthesis.render(G.synthesis.vector_to_styles(s, base_styles), noise_mode=noise_mode)
+        return (x_in + img - rec0).clamp(-1.0, 1.0) if residual else img
+
+    def _logits(s, augment=False):
+        if not direct_blackbox:
+            return agent(s)
+        img = _img(s)
+        if augment:
+            img = _random_aug(img)
+        return blackbox.net(blackbox._prep(img))
+
+    def _bb_logits(s):
+        with torch.no_grad():
+            return blackbox.net(blackbox._prep(_img(s)))
+
+    offset = None
+    with torch.no_grad():
+        logits0 = _logits(s0)
+        if calibrate_every > 0:
+            offset = _bb_logits(s0) - logits0
+            logits0 = logits0 + offset
         p0 = torch.softmax(logits0, dim=1) if mode == "softmax" else torch.sigmoid(logits0)
 
     mask = build_layer_mask(G.synthesis, min_res=min_res, device=device)
@@ -113,15 +170,34 @@ def generate_counterfactual(
     other_cols = [c for c in range(num_classes) if c != target_idx]
 
     with torch.enable_grad():
-        for _ in range(steps):
+        for step in range(steps):
             s = s0 + delta * mask
-            logits = _predict_logits(G, base_styles, s, agent, blackbox, direct_blackbox, noise_mode)
+            if calibrate_every > 0 and step > 0 and step % calibrate_every == 0:
+                with torch.no_grad():
+                    offset = _bb_logits(s.detach()) - agent(s.detach())
+            logits = _logits(s, augment=eot)
+            if offset is not None:
+                logits = logits + offset
 
-            if early_stop_tol > 0:
+            # Với EOT, logits bị nhiễu ngẫu nhiên nên không dùng để dừng sớm
+            if early_stop_tol > 0 and not eot:
                 with torch.no_grad():
                     cur_p = torch.softmax(logits, dim=1)[:, target_idx] if mode == "softmax" else torch.sigmoid(logits[:, target_idx])
-                    if (cur_p - t_prob).abs().max().item() < early_stop_tol:
-                        break
+                    reached = (cur_p - t_prob).abs().max().item() < early_stop_tol
+                    stop = False
+                    if reached:
+                        if offset is None:
+                            stop = True
+                        else:
+                            # agent hay tự tin quá mức: xác minh bằng blackbox thật trước khi dừng
+                            offset = _bb_logits(s.detach()) - agent(s.detach())
+                            chk = agent(s.detach()) + offset
+                            true_p = torch.softmax(chk, dim=1)[:, target_idx] if mode == "softmax" else torch.sigmoid(chk[:, target_idx])
+                            stop = (true_p - t_prob).abs().max().item() < early_stop_tol
+                if stop:
+                    break
+                if reached and offset is not None:
+                    logits = _logits(s, augment=False) + offset  # offset vừa cập nhật, tính lại có gradient
 
             if mode == "softmax":
                 p_other0 = p0[:, other_cols]
@@ -143,8 +219,9 @@ def generate_counterfactual(
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
+            if max_delta:
+                delta.data.clamp_(-max_delta, max_delta)  # vùng tin cậy, khớp với miền huấn luyện của agent
 
     with torch.no_grad():
         s_final = s0 + delta.detach() * mask
-        styles_cf = G.synthesis.vector_to_styles(s_final, base_styles)
-        return G.synthesis.render(styles_cf, noise_mode=noise_mode).clamp(-1.0, 1.0)
+        return _img(s_final).clamp(-1.0, 1.0)
