@@ -214,10 +214,30 @@ def generate_counterfactual(
                     cls_loss = cls_loss + preserve_other_weight * other_loss
 
             prox_loss = l1_weight * delta.abs().mean() + l2_weight * delta.square().mean()
-            loss = cls_loss + prox_loss
 
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
+            if (not direct_blackbox) and hasattr(agent, "predict_grad"):
+                if mode == "softmax":
+                    dL_dlog = torch.autograd.grad(cls_loss, logits, retain_graph=False)[0][:, target_idx].detach()
+                    rest_loss = prox_loss
+                else:
+                    target_cls_loss = F.binary_cross_entropy_with_logits(logits[:, target_idx], t_prob)
+                    has_other = preserve_other_weight > 0 and bool(other_cols)
+                    dL_dlog = torch.autograd.grad(target_cls_loss, logits, retain_graph=has_other)[0][:, target_idx].detach()
+                    rest_loss = prox_loss
+                    if has_other:
+                        rest_loss = rest_loss + preserve_other_weight * F.binary_cross_entropy_with_logits(
+                            logits[:, other_cols], p0[:, other_cols]
+                        )
+                opt.zero_grad(set_to_none=True)
+                rest_loss.backward()
+                with torch.no_grad():
+                    g_dir = agent.predict_grad(s.detach(), target_idx)
+                g_target = (dL_dlog.unsqueeze(1) * g_dir) * mask
+                delta.grad = g_target if delta.grad is None else (delta.grad + g_target)
+            else:
+                loss = cls_loss + prox_loss
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
             opt.step()
             if max_delta:
                 delta.data.clamp_(-max_delta, max_delta)  # vùng tin cậy, khớp với miền huấn luyện của agent
