@@ -9,11 +9,18 @@ DEFAULT_LEVELS = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.99]
 
 def progressive_counterfactuals(G, E, agent, blackbox, x_m11, target_idx, mode="bernoulli", levels=None, opt_cfg=None):
     levels = levels or DEFAULT_LEVELS
-    opt_cfg = opt_cfg or {}
+    opt_cfg = dict(opt_cfg or {})
+    full_steps = opt_cfg.get("steps", 50)
+    step_inc = max(20, full_steps // 3)
     outs = []
-    for c in levels:
-        xc_m11 = generate_counterfactual(
-            G, E, agent, x_m11, target_idx=target_idx, target_prob=c, mode=mode, blackbox=blackbox, **opt_cfg
+    delta = None
+    for i, c in enumerate(levels):
+        cfg = dict(opt_cfg)
+        if i > 0 and delta is not None:
+            cfg["steps"] = min(full_steps, step_inc)
+        xc_m11, delta = generate_counterfactual(
+            G, E, agent, x_m11, target_idx=target_idx, target_prob=c, mode=mode, blackbox=blackbox,
+            init_delta=delta, return_delta=True, **cfg
         )
         outs.append((xc_m11 + 1.0) * 0.5)
     xcs01 = torch.stack(outs, dim=1)

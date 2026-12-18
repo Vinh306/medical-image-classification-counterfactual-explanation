@@ -96,6 +96,8 @@ def generate_counterfactual(
     residual=False,
     calibrate_every=0,
     max_delta=None,
+    init_delta=None,
+    return_delta=False,
 ):
     """eot: tối ưu với blur/resize/nhiễu/dịch ngẫu nhiên để buộc thay đổi bền (cần direct_blackbox, nên tăng steps).
     residual: ảnh đầu ra = x + G(s_cf) - G(s_0), giữ nguyên chi tiết ảnh gốc mà bản tái tạo làm mất (cần direct_blackbox).
@@ -163,7 +165,10 @@ def generate_counterfactual(
         t_prob = target_prob.to(device).float()
     t_prob = t_prob.clamp(1e-4, 1.0 - 1e-4)
 
-    delta = torch.zeros_like(s0, requires_grad=True)
+    if init_delta is None:
+        delta = torch.zeros_like(s0, requires_grad=True)
+    else:
+        delta = init_delta.detach().to(device).clone().requires_grad_(True)
     opt = torch.optim.Adam([delta], lr=lr)
 
     num_classes = p0.shape[1]
@@ -244,4 +249,5 @@ def generate_counterfactual(
 
     with torch.no_grad():
         s_final = s0 + delta.detach() * mask
-        return _img(s_final).clamp(-1.0, 1.0)
+        img_out = _img(s_final).clamp(-1.0, 1.0)
+        return (img_out, delta.detach()) if return_delta else img_out
