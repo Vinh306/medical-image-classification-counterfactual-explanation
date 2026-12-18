@@ -170,10 +170,12 @@ def _agent_grad(agent, s_t, c, idx):
 
 
 def rollout_and_label(G, blackbox, ws_all, base_idx, mask, n_steps, lr, record_every, mode, device,
-                      num_classes, agent=None, batch=8, grad_every=1, focus=None, focus_prob=0.5, max_delta=None):
+                      num_classes, agent=None, batch=8, grad_every=1, focus=None, focus_prob=0.5, max_delta=None,
+                      return_pairs=False):
     if max_delta is None:
         max_delta = _CFG["max_delta"]
     S, H, P, GM, C, GR = [], [], [], [], [], []
+    P0s, P1s, P0h, P1h, Pc = [], [], [], [], []
     for i in range(0, len(base_idx), batch):
         ws_b = ws_all[base_idx[i:i + batch]].to(device)
         B = len(ws_b)
@@ -186,6 +188,7 @@ def rollout_and_label(G, blackbox, ws_all, base_idx, mask, n_steps, lr, record_e
         delta = torch.zeros_like(s0, requires_grad=True)
         opt = torch.optim.Adam([delta], lr=lr)
         rec_idx = 0
+        prev_s = prev_h = prev_ok = None
 
         for t in range(n_steps):
             s_t = s0 + delta.detach() * mask
@@ -207,6 +210,17 @@ def rollout_and_label(G, blackbox, ws_all, base_idx, mask, n_steps, lr, record_e
                 if has_g:
                     C.append(c.cpu())
                     GR.append(g_t.cpu())
+                if return_pairs:
+                    ok_st = torch.isfinite(s_t).all(1) & torch.isfinite(h_t).all(1)
+                    if prev_s is not None:
+                        both = prev_ok & ok_st
+                        if bool(both.any()):
+                            P0s.append(prev_s[both].cpu())
+                            P1s.append(s_t[both].detach().cpu())
+                            P0h.append(prev_h[both].cpu())
+                            P1h.append(h_t[both].cpu())
+                            Pc.append(c[both].cpu())
+                    prev_s, prev_h, prev_ok = s_t.detach(), h_t, ok_st
                 rec_idx += 1
             delta.grad = -(sign * drive) * mask
             opt.step()
@@ -217,13 +231,16 @@ def rollout_and_label(G, blackbox, ws_all, base_idx, mask, n_steps, lr, record_e
     gm, C_all, GR_all = torch.cat(GM, 0), torch.cat(C, 0), torch.cat(GR, 0)
     ok = torch.isfinite(H_all).all(1) & torch.isfinite(P_all).all(1) & torch.isfinite(S_all).all(1)
     ok_g = ok[gm] & torch.isfinite(GR_all).all(1)
+    pairs = tuple(torch.cat(x, 0) for x in (P0s, P1s, P0h, P1h, Pc)) if (return_pairs and P0s) else None
     if bool(ok.all()) and bool(ok_g.all()):
         S_g = S_all if bool(gm.all()) else S_all[gm]
-        return S_all, H_all, P_all, S_g, C_all, GR_all
-    print(f"  [cảnh báo] bỏ {int((~ok).sum())}/{len(ok)} điểm giá trị và {int((~ok_g).sum())}/{len(ok_g)} điểm gradient "
-          f"không hữu hạn (NaN/inf).", flush=True)
-    S_g = S_all[gm][ok_g]
-    return S_all[ok], H_all[ok], P_all[ok], S_g, C_all[ok_g], GR_all[ok_g]
+        res = (S_all, H_all, P_all, S_g, C_all, GR_all)
+    else:
+        print(f"  [cảnh báo] bỏ {int((~ok).sum())}/{len(ok)} điểm giá trị và {int((~ok_g).sum())}/{len(ok_g)} điểm gradient "
+              f"không hữu hạn (NaN/inf).", flush=True)
+        S_g = S_all[gm][ok_g]
+        res = (S_all[ok], H_all[ok], P_all[ok], S_g, C_all[ok_g], GR_all[ok_g])
+    return (*res, pairs) if return_pairs else res
 
 
 def trajectory_eval(G, blackbox, agent, ws, cs, signs, mask, n_steps, lr, device, batch=8, max_delta=None):
@@ -354,6 +371,7 @@ def main():
     p.add_argument("--lw-grad", type=float, default=1.0)
     p.add_argument("--lw-gnorm", type=float, default=0.5)
     p.add_argument("--lw-gsign", type=float, default=1.0, help="Trọng số hiệu suất dấu gradient (tương ứng bước Adam đầu)")
+    p.add_argument("--lw-path", type=float, default=1.0, help="Trọng số nhất quán Δlogit dọc quỹ đạo rollout")
     p.add_argument("--lw-l1", type=float, default=1e-4)
     p.add_argument("--max-pos-weight", type=float, default=8.0)
     # Rollout teacher
@@ -451,6 +469,7 @@ def main():
     use_grad = args.lw_grad > 0 and args.n_roll > 0
     S_g = C_g = G_g = None
     val_pack = None
+    pair_pack = None
     n_ev = min(args.n_eval_traj, len(ws_val))
 
     def save_cache():
@@ -459,7 +478,7 @@ def main():
         os.makedirs(os.path.dirname(args.cache_path) or ".", exist_ok=True)
         torch.save(dict(S_tr=S_tr, P_tr=P_tr, H_tr=H_tr, S_val=S_val, P_val=P_val, H_val=H_val,
                         s_mean=s_mean, s_std=s_std, ws_tr_all=ws_tr_all, ws_val=ws_val,
-                        S_g=S_g, C_g=C_g, G_g=G_g, val_pack=val_pack,
+                        S_g=S_g, C_g=C_g, G_g=G_g, val_pack=val_pack, pair_pack=pair_pack,
                         ev=(ev_ws, ev_c, ev_sign), gain_bb=gain_bb), args.cache_path + ".tmp")
         os.replace(args.cache_path + ".tmp", args.cache_path)
         log(f"Đã lưu cache dữ liệu tại {args.cache_path}")
@@ -469,9 +488,10 @@ def main():
             n_base = min(args.n_roll, len(ws_tr_all))
             log(f"Rollout teacher: {n_base} điểm gốc x {args.roll_steps} bước (ghi mỗi {args.roll_every} bước, gradient thật ở mọi điểm)...")
             base = torch.randperm(len(ws_tr_all))[:args.n_roll]
-            S_n, H_n, P_n, S_g, C_g, G_g = rollout_and_label(
+            S_n, H_n, P_n, S_g, C_g, G_g, pair_pack = rollout_and_label(
                 G, blackbox, ws_tr_all, base, infer_mask, args.roll_steps, args.roll_lr, args.roll_every,
                 args.mode, device, num_classes, agent=None, batch=args.roll_batch, focus=focus, focus_prob=args.focus_prob,
+                return_pairs=True,
             )
             S_tr, P_tr, H_tr = torch.cat([S_tr, S_n]), torch.cat([P_tr, P_n]), torch.cat([H_tr, H_n])
             del S_n, H_n, P_n
@@ -505,6 +525,7 @@ def main():
     else:
         S_g, C_g, G_g = cache["S_g"], cache["C_g"], cache["G_g"]
         val_pack = cache["val_pack"]
+        pair_pack = cache.get("pair_pack")
         ev_ws, ev_c, ev_sign = cache["ev"]
         gain_bb = cache["gain_bb"]
         cache = None
@@ -520,9 +541,10 @@ def main():
     def make_loaders():
         tl = DataLoader(TensorDataset(S_tr, P_tr, H_tr), batch_size=args.batch, shuffle=True)
         gl = DataLoader(TensorDataset(S_g, C_g, G_g), batch_size=args.grad_batch, shuffle=True) if S_g is not None else None
-        return tl, gl
+        pl = DataLoader(TensorDataset(*pair_pack), batch_size=args.grad_batch, shuffle=True) if (pair_pack is not None and args.lw_path > 0) else None
+        return tl, gl, pl
 
-    train_loader, grad_loader = make_loaders()
+    train_loader, grad_loader, pair_loader = make_loaders()
     val_loader = DataLoader(TensorDataset(S_val, P_val, H_val), batch_size=args.batch, shuffle=False)
 
     trainable_params = [p_ for p_ in agent.parameters() if p_.requires_grad]
@@ -564,15 +586,20 @@ def main():
             log(f"[DAgger] epoch {ep}: rollout {args.dagger_steps} bước bằng agent hiện tại ({args.n_dagger} điểm gốc)...")
             agent.eval()
             base = torch.randperm(len(ws_tr_all))[:args.n_dagger]
-            S_n, H_n, P_n, S_gn, C_gn, G_gn = rollout_and_label(
+            S_n, H_n, P_n, S_gn, C_gn, G_gn, pair_n = rollout_and_label(
                 G, blackbox, ws_tr_all, base, infer_mask, args.dagger_steps, args.roll_lr, args.dagger_record_every,
                 args.mode, device, num_classes, agent=agent, batch=args.roll_batch, grad_every=args.dagger_grad_every,
-                focus=focus, focus_prob=args.focus_prob,
+                focus=focus, focus_prob=args.focus_prob, return_pairs=True,
             )
             S_tr, P_tr, H_tr = torch.cat([S_tr, S_n]), torch.cat([P_tr, P_n]), torch.cat([H_tr, H_n])
             S_g, C_g, G_g = torch.cat([S_g, S_gn]), torch.cat([C_g, C_gn]), torch.cat([G_g, G_gn])
-            del S_n, H_n, P_n, S_gn, C_gn, G_gn
-            train_loader, grad_loader = make_loaders()
+            if pair_n is not None:
+                pair_pack = pair_n if pair_pack is None else tuple(torch.cat([a, b], 0) for a, b in zip(pair_pack, pair_n))
+                if len(pair_pack[0]) > 60000:
+                    keep = torch.randperm(len(pair_pack[0]))[:60000]
+                    pair_pack = tuple(t[keep] for t in pair_pack)
+            del S_n, H_n, P_n, S_gn, C_gn, G_gn, pair_n
+            train_loader, grad_loader, pair_loader = make_loaders()
             log(f"[DAgger] tổng điểm giá trị: {len(S_tr)}; tổng điểm có gradient: {len(S_g)}.")
 
         agent.train()
@@ -581,6 +608,7 @@ def main():
         n_skipped = 0
         dbg = {"n": 0}
         grad_iter = iter(grad_loader) if grad_loader is not None else None
+        pair_iter = iter(pair_loader) if pair_loader is not None else None
 
         for s_b, p_b, h_b in train_loader:
             s_b, p_b, h_b = s_b.to(device), p_b.to(device), h_b.to(device)
@@ -604,6 +632,27 @@ def main():
             loss_logit = F.smooth_l1_loss(logits, lg_bb)
             loss_l1 = agent.l1_weight_penalty()
             loss = kl + args.lw_feat * loss_feat + args.lw_logit * loss_logit + args.lw_l1 * loss_l1
+
+            if pair_iter is not None:
+                try:
+                    s0_p, s1_p, h0_p, h1_p, c_p = next(pair_iter)
+                except StopIteration:
+                    pair_iter = iter(pair_loader)
+                    s0_p, s1_p, h0_p, h1_p, c_p = next(pair_iter)
+                s0_p, s1_p, h0_p, h1_p, c_p = s0_p.to(device), s1_p.to(device), h0_p.to(device), h1_p.to(device), c_p.to(device)
+                lg0_p, lg1_p = agent(s0_p), agent(s1_p)
+                with torch.no_grad():
+                    bb_h = getattr(agent, "bb_head", agent.head)
+                    d_lg_bb = bb_h(h1_p) - bb_h(h0_p)
+                loss_path = F.smooth_l1_loss(lg1_p - lg0_p, d_lg_bb)
+                if hasattr(agent, "predict_grad"):
+                    g_p = agent.predict_grad(s0_p, c_p) * infer_mask
+                    ds = (s1_p - s0_p) * infer_mask
+                    pred_dl = (g_p * ds).sum(dim=1)
+                    rp = torch.arange(len(c_p), device=device)
+                    head_dl = (lg1_p - lg0_p)[rp, c_p]
+                    loss_path = loss_path + 0.5 * F.smooth_l1_loss(head_dl, pred_dl.detach()) + 0.25 * F.smooth_l1_loss(pred_dl, d_lg_bb[rp, c_p])
+                loss = loss + args.lw_path * loss_path
 
             if grad_iter is not None:
                 try:

@@ -153,7 +153,8 @@ class DualHeadGradientAgent(nn.Module):
         self.register_buffer("active_mask", torch.ones(style_dim))
 
         self.in_proj = nn.Linear(style_dim, hidden_dim)
-        self.blocks = nn.ModuleList([ResBlock1D(hidden_dim, dropout) for _ in range(depth)])
+        # Giữ nhánh head sắc nét (không bị dropout làm nhiễu), chỉ dùng dropout mạnh cho grad_mlp
+        self.blocks = nn.ModuleList([ResBlock1D(hidden_dim, dropout=0.0) for _ in range(depth)])
         self.out_norm = nn.Sequential(nn.LayerNorm(hidden_dim), nn.SiLU())
 
         self.feat_head = nn.Linear(hidden_dim, feat_dim)
