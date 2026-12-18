@@ -347,6 +347,7 @@ def main():
     p.add_argument("--batch", type=int, default=128)
     p.add_argument("--grad-batch", type=int, default=64)
     p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--weight-decay", type=float, default=1e-2)
     p.add_argument("--clip", type=float, default=5.0, help="Cắt chuẩn gradient khi train (double-backward có thể nhảy vọt)")
     p.add_argument("--lw-feat", type=float, default=1.0)
     p.add_argument("--lw-logit", type=float, default=1.0)
@@ -480,6 +481,7 @@ def main():
             _, H_v, _, S_vg, C_vg, G_vg = rollout_and_label(
                 G, blackbox, ws_val, vb, infer_mask, args.roll_steps, args.roll_lr, args.roll_every,
                 args.mode, device, num_classes, agent=None, batch=args.roll_batch,
+                focus=focus, focus_prob=args.focus_prob,
             )
             # tập val teacher: nếu không có điểm nào bị loại thì H_v thẳng hàng với S_vg
             if len(H_v) == len(S_vg):
@@ -492,6 +494,10 @@ def main():
         ev_ws = ws_val[ev_idx]
         gen = torch.Generator().manual_seed(1234)
         ev_c = torch.randint(0, num_classes, (n_ev,), generator=gen)
+        if focus:
+            fc = torch.tensor(focus)
+            pick = torch.rand(n_ev, generator=gen) < args.focus_prob
+            ev_c = torch.where(pick, fc[torch.randint(0, len(fc), (n_ev,), generator=gen)], ev_c)
         ev_sign = torch.randint(0, 2, (n_ev, 1), generator=gen).float() * 2.0 - 1.0
         log(f"Đo mức tham chiếu: blackbox dẫn đường {args.eval_steps} bước trên {n_ev} mẫu...")
         gain_bb, _ = trajectory_eval(G, blackbox, None, ev_ws, ev_c, ev_sign, infer_mask, args.eval_steps, args.roll_lr, device)
@@ -520,7 +526,7 @@ def main():
     val_loader = DataLoader(TensorDataset(S_val, P_val, H_val), batch_size=args.batch, shuffle=False)
 
     trainable_params = [p_ for p_ in agent.parameters() if p_.requires_grad]
-    opt = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=1e-4)
+    opt = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=args.weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs, eta_min=args.lr * 0.05)
 
     if args.mode == "bernoulli":

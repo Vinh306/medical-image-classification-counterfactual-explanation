@@ -165,9 +165,11 @@ class DualHeadGradientAgent(nn.Module):
         self.grad_mlp = nn.Sequential(
             nn.LayerNorm(hidden_dim),
             nn.SiLU(),
+            nn.Dropout(dropout),
             nn.Linear(hidden_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.SiLU(),
+            nn.Dropout(dropout),
             nn.Linear(hidden_dim, style_dim),
         )
 
