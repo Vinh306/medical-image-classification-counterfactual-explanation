@@ -495,6 +495,9 @@ def main():
             )
             S_tr, P_tr, H_tr = torch.cat([S_tr, S_n]), torch.cat([P_tr, P_n]), torch.cat([H_tr, H_n])
             del S_n, H_n, P_n
+            if pair_pack is not None and len(pair_pack[0]) > 25000:
+                keep = torch.randperm(len(pair_pack[0]))[:25000]
+                pair_pack = tuple(t[keep] for t in pair_pack)
             log(f"  thêm {len(S_g)} điểm ngoài đa tạp (có gradient thật của blackbox).")
 
             vb = torch.randperm(len(ws_val))[:args.n_val_roll]
@@ -594,11 +597,15 @@ def main():
             S_tr, P_tr, H_tr = torch.cat([S_tr, S_n]), torch.cat([P_tr, P_n]), torch.cat([H_tr, H_n])
             S_g, C_g, G_g = torch.cat([S_g, S_gn]), torch.cat([C_g, C_gn]), torch.cat([G_g, G_gn])
             if pair_n is not None:
+                if len(pair_n[0]) > 12500:
+                    kn = torch.randperm(len(pair_n[0]))[:12500]
+                    pair_n = tuple(t[kn] for t in pair_n)
+                if pair_pack is not None and len(pair_pack[0]) > 12500:
+                    ko = torch.randperm(len(pair_pack[0]))[:12500]
+                    pair_pack = tuple(t[ko] for t in pair_pack)
                 pair_pack = pair_n if pair_pack is None else tuple(torch.cat([a, b], 0) for a, b in zip(pair_pack, pair_n))
-                if len(pair_pack[0]) > 60000:
-                    keep = torch.randperm(len(pair_pack[0]))[:60000]
-                    pair_pack = tuple(t[keep] for t in pair_pack)
             del S_n, H_n, P_n, S_gn, C_gn, G_gn, pair_n
+            import gc; gc.collect()
             train_loader, grad_loader, pair_loader = make_loaders()
             log(f"[DAgger] tổng điểm giá trị: {len(S_tr)}; tổng điểm có gradient: {len(S_g)}.")
 
