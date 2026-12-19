@@ -98,6 +98,8 @@ def generate_counterfactual(
     max_delta=None,
     init_delta=None,
     return_delta=False,
+    space="stylespace",
+    ws_start=6,
 ):
     """eot: tối ưu với blur/resize/nhiễu/dịch ngẫu nhiên để buộc thay đổi bền (cần direct_blackbox, nên tăng steps).
     residual: ảnh đầu ra = x + G(s_cf) - G(s_0), giữ nguyên chi tiết ảnh gốc mà bản tái tạo làm mất (cần direct_blackbox).
@@ -108,6 +110,8 @@ def generate_counterfactual(
         raise ValueError("direct_blackbox=True yêu cầu truyền blackbox.")
     if not direct_blackbox and agent is None:
         raise ValueError("Cần truyền agent khi direct_blackbox=False.")
+    if space == "wplus" and not direct_blackbox:
+        raise ValueError("Chế độ space='wplus' hiện yêu cầu direct_blackbox=True.")
     if (eot or residual) and not direct_blackbox:
         raise ValueError("eot/residual chỉ hỗ trợ direct_blackbox=True (agent được huấn luyện trên ảnh tái tạo).")
 
@@ -127,12 +131,18 @@ def generate_counterfactual(
 
     with torch.no_grad():
         ws, _ = E(x_in)
-        base_styles = [st.detach() for st in G.synthesis.compute_styles(ws)]
-        s0 = G.synthesis.styles_to_vector(base_styles).detach()
-        rec0 = G.synthesis.render(base_styles, noise_mode=noise_mode) if residual else None
+        if space == "wplus":
+            s0 = ws.detach()
+            base_styles = None
+            rec0 = G.synthesis.render(G.synthesis.compute_styles(s0), noise_mode=noise_mode) if residual else None
+        else:
+            base_styles = [st.detach() for st in G.synthesis.compute_styles(ws)]
+            s0 = G.synthesis.styles_to_vector(base_styles).detach()
+            rec0 = G.synthesis.render(base_styles, noise_mode=noise_mode) if residual else None
 
     def _img(s):
-        img = G.synthesis.render(G.synthesis.vector_to_styles(s, base_styles), noise_mode=noise_mode)
+        styles = G.synthesis.compute_styles(s) if space == "wplus" else G.synthesis.vector_to_styles(s, base_styles)
+        img = G.synthesis.render(styles, noise_mode=noise_mode)
         return (x_in + img - rec0).clamp(-1.0, 1.0) if residual else img
 
     def _logits(s, augment=False):
@@ -155,9 +165,13 @@ def generate_counterfactual(
             logits0 = logits0 + offset
         p0 = torch.softmax(logits0, dim=1) if mode == "softmax" else torch.sigmoid(logits0)
 
-    mask = build_layer_mask(G.synthesis, min_res=min_res, device=device)
-    if not direct_blackbox and hasattr(agent, "active_mask"):
-        mask = mask * agent.active_mask
+    if space == "wplus":
+        mask = torch.zeros_like(s0)
+        mask[:, ws_start:] = 1.0
+    else:
+        mask = build_layer_mask(G.synthesis, min_res=min_res, device=device)
+        if not direct_blackbox and hasattr(agent, "active_mask"):
+            mask = mask * agent.active_mask
 
     if isinstance(target_prob, (int, float)):
         t_prob = torch.full((x_in.shape[0],), float(target_prob), device=device)
