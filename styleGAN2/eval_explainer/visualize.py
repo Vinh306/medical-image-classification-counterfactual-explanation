@@ -3,6 +3,7 @@ import torch
 from PIL import Image, ImageDraw
 
 from .counterfactual import blackbox_prob, generate_counterfactual
+from ..agent.agent import build_layer_mask
 
 DEFAULT_LEVELS = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.99]
 
@@ -10,33 +11,68 @@ DEFAULT_LEVELS = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.99]
 def progressive_counterfactuals(G, E, agent, blackbox, x_m11, target_idx, mode="bernoulli", levels=None, opt_cfg=None):
     levels = levels or DEFAULT_LEVELS
     opt_cfg = dict(opt_cfg or {})
-    if opt_cfg.get("direct_blackbox", False) or agent is None:
-        p0 = blackbox_prob(blackbox, x_m11, target_idx).mean().item()
-    else:
-        with torch.no_grad():
-            g_ch = getattr(G.synthesis, "img_channels", x_m11.shape[1])
-            if x_m11.shape[1] == 1 and g_ch == 3:
-                x_in = x_m11.repeat(1, 3, 1, 1)
-            elif x_m11.shape[1] == 3 and g_ch == 1:
-                x_in = x_m11.mean(dim=1, keepdim=True)
-            else:
-                x_in = x_m11
-            ws, _ = E(x_in)
-            s0 = G.synthesis.styles_to_vector(G.synthesis.compute_styles(ws))
+    device = x_m11.device
+    space = opt_cfg.get("space", "stylespace")
+    ws_start = opt_cfg.get("ws_start", 6)
+    min_res = opt_cfg.get("min_res", 32)
+    noise_mode = opt_cfg.get("noise_mode", "const")
+    direct_bb = opt_cfg.get("direct_blackbox", False)
+    residual = opt_cfg.get("residual", False)
+
+    with torch.no_grad():
+        g_ch = getattr(G.synthesis, "img_channels", x_m11.shape[1])
+        if x_m11.shape[1] == 1 and g_ch == 3:
+            x_in = x_m11.repeat(1, 3, 1, 1)
+        elif x_m11.shape[1] == 3 and g_ch == 1:
+            x_in = x_m11.mean(dim=1, keepdim=True)
+        else:
+            x_in = x_m11
+        ws, _ = E(x_in)
+        if space == "wplus":
+            s0 = ws.detach()
+            base_styles = None
+            mask = torch.zeros_like(s0)
+            mask[:, ws_start:] = 1.0
+            rec0 = G.synthesis.render(G.synthesis.compute_styles(s0), noise_mode=noise_mode) if residual else None
+        else:
+            base_styles = [st.detach() for st in G.synthesis.compute_styles(ws)]
+            s0 = G.synthesis.styles_to_vector(base_styles).detach()
+            mask = build_layer_mask(G.synthesis, min_res=min_res, device=device)
+            if not direct_bb and hasattr(agent, "active_mask"):
+                mask = mask * agent.active_mask
+            rec0 = G.synthesis.render(base_styles, noise_mode=noise_mode) if residual else None
+
+        if direct_bb or agent is None:
+            p0 = blackbox_prob(blackbox, x_m11, target_idx).mean().item()
+        else:
             lg0 = agent(s0)
             p0 = (torch.softmax(lg0, dim=1) if mode == "softmax" else torch.sigmoid(lg0))[:, target_idx].mean().item()
 
-    down = sorted([(i, c) for i, c in enumerate(levels) if c < p0], key=lambda x: x[1], reverse=True)
-    up = sorted([(i, c) for i, c in enumerate(levels) if c >= p0], key=lambda x: x[1])
-    outs = [None] * len(levels)
-    for branch in (down, up):
-        delta = None
-        for idx, c in branch:
-            xc_m11, delta = generate_counterfactual(
-                G, E, agent, x_m11, target_idx=target_idx, target_prob=c, mode=mode, blackbox=blackbox,
-                init_delta=delta, return_delta=True, **opt_cfg
-            )
-            outs[idx] = (xc_m11 + 1.0) * 0.5
+    c_min, c_max = min(levels), max(levels)
+    _, delta_neg = generate_counterfactual(
+        G, E, agent, x_m11, target_idx=target_idx, target_prob=c_min, mode=mode, blackbox=blackbox,
+        return_delta=True, **opt_cfg
+    )
+    _, delta_pos = generate_counterfactual(
+        G, E, agent, x_m11, target_idx=target_idx, target_prob=c_max, mode=mode, blackbox=blackbox,
+        return_delta=True, **opt_cfg
+    )
+
+    outs = []
+    with torch.no_grad():
+        for c in levels:
+            if c <= p0:
+                alpha = (p0 - c) / max(p0 - c_min, 1e-6)
+                delta_c = alpha * delta_neg
+            else:
+                alpha = (c - p0) / max(c_max - p0, 1e-6)
+                delta_c = alpha * delta_pos
+            s_c = s0 + delta_c * mask
+            styles = G.synthesis.compute_styles(s_c) if space == "wplus" else G.synthesis.vector_to_styles(s_c, base_styles)
+            img = G.synthesis.render(styles, noise_mode=noise_mode)
+            if residual:
+                img = (x_in + img - rec0).clamp(-1.0, 1.0)
+            outs.append((img.clamp(-1.0, 1.0) + 1.0) * 0.5)
     xcs01 = torch.stack(outs, dim=1)
     with torch.no_grad():
         preds = torch.stack([blackbox_prob(blackbox, o * 2.0 - 1.0, target_idx) for o in outs], dim=1)
