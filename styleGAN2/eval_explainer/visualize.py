@@ -1,6 +1,6 @@
 import numpy as np
 import torch
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 from .counterfactual import blackbox_prob, generate_counterfactual
 
@@ -52,7 +52,15 @@ def save_grid_png(path: str, x01, xcs01, preds, fx, levels=None, ncols=6, gap=8)
     names.append("|x(c=0)-x(c=1)|")
 
     H, W = x01.shape[-2:]
-    text_h = 24
+    font_size = max(18, H // 12)
+    try:
+        font = ImageFont.load_default(size=font_size)
+    except TypeError:
+        try:
+            font = ImageFont.truetype("DejaVuSans.ttf", font_size)
+        except OSError:
+            font = ImageFont.load_default()
+    text_h = font_size + 12
     nrows = (len(tiles) + ncols - 1) // ncols
 
     canvas_w = ncols * W + (ncols + 1) * gap
@@ -69,6 +77,6 @@ def save_grid_png(path: str, x01, xcs01, preds, fx, levels=None, ncols=6, gap=8)
         x_pos = gap + c * (W + gap)
         y_pos = gap + r * (H + text_h + gap)
         canvas.paste(tile_img, (x_pos, y_pos))
-        draw.text((x_pos + 6, y_pos + H + 4), title, fill=(255, 255, 255))
+        draw.text((x_pos + 6, y_pos + H + 5), title, fill=(255, 255, 255), font=font)
 
     canvas.save(path, dpi=(300, 300))
