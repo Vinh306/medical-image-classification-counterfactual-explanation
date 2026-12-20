@@ -306,7 +306,7 @@ def grad_match_loss(grad_ag, g_bb, mask, lw_norm, lw_sign):
     return loss, cos.mean().detach(), log_ratio.abs().mean().detach(), eff_hard.mean()
 
 
-def eval_grad_set(agent, loader, mask, device):
+def eval_grad_set(agent, loader, mask, device, single_class=None):
     agent.eval()
     bb_head = getattr(agent, "bb_head", agent.head)
     cos_all, lr_all, mae_all, eff_all = [], [], [], []
@@ -327,7 +327,8 @@ def eval_grad_set(agent, loader, mask, device):
         lr_all.append((ga.norm(dim=1).clamp_min(1e-6).log() - gb.norm(dim=1).clamp_min(1e-6).log()).abs().cpu())
         eff_all.append(((gb * torch.sign(ga)).sum(dim=1) / gb.abs().sum(dim=1).clamp_min(1e-8)).cpu())
         with torch.no_grad():
-            mae_all.append((lg.detach() - bb_head(h_b)).abs().mean(dim=1).cpu())
+            diff_lg = (lg.detach() - bb_head(h_b)).abs()
+            mae_all.append((diff_lg[:, single_class] if single_class is not None else diff_lg.mean(dim=1)).cpu())
     return tuple(torch.cat(x).mean().item() for x in (cos_all, lr_all, mae_all, eff_all))
 
 
@@ -383,6 +384,7 @@ def main():
     p.add_argument("--n-val-roll", type=int, default=100)
     p.add_argument("--focus-classes", default="", help="Danh sách chỉ số lớp ưu tiên, ví dụ '10' hoặc '2,10'")
     p.add_argument("--focus-prob", type=float, default=0.5)
+    p.add_argument("--single-class", type=int, default=None, help="Chuyên biệt hóa head & loss cho 1 lớp (vd: 10)")
     # DAgger
     p.add_argument("--dagger-rounds", type=int, default=4)
     p.add_argument("--dagger-start", type=int, default=8)
@@ -415,6 +417,11 @@ def main():
         log("Lưu ý: --n-grad đã bị thay bằng --n-roll; tham số --n-grad bị bỏ qua.")
 
     focus = [int(x) for x in args.focus_classes.split(",") if x.strip()] or None
+    tc = args.single_class
+    if tc is not None:
+        focus = [tc]
+        args.focus_prob = 1.0
+        log(f"Chế độ chuyên biệt lớp {tc} (100% rollout & loss ưu tiên cho lớp {tc}).")
     device = torch.device(args.device)
     G, E, sg2_args = load_ge_from_checkpoint(args.sg2_ckpt, device)
     blackbox = ClassifierKL(args.blackbox_ckpt, mode=args.mode).to(device).eval()
@@ -631,12 +638,16 @@ def main():
                 bce = F.binary_cross_entropy_with_logits(logits, p_b, reduction="none")
                 ent = F.binary_cross_entropy(p_b.clamp(1e-7, 1 - 1e-7), p_b, reduction="none")
                 w = 1.0 + (pos_weight - 1.0) * p_b
-                kl = (w * (bce - ent)).mean()
+                kl_per = w * (bce - ent)
+                kl = (kl_per[:, tc].mean() + 0.05 * kl_per.mean()) if tc is not None else kl_per.mean()
 
-            loss_feat = F.l1_loss(h_hat, h_b)
+            loss_feat = F.l1_loss(h_hat, h_b) if args.lw_feat > 0 else torch.zeros((), device=device)
             with torch.no_grad():
                 lg_bb = getattr(agent, "bb_head", agent.head)(h_b)  # head đóng băng = classifier thật, nên đây chính là logit của blackbox
-            loss_logit = F.smooth_l1_loss(logits, lg_bb)
+            loss_logit = (
+                (F.smooth_l1_loss(logits[:, tc], lg_bb[:, tc]) + 0.05 * F.smooth_l1_loss(logits, lg_bb))
+                if tc is not None else F.smooth_l1_loss(logits, lg_bb)
+            )
             loss_l1 = agent.l1_weight_penalty()
             loss = kl + args.lw_feat * loss_feat + args.lw_logit * loss_logit + args.lw_l1 * loss_l1
 
@@ -651,7 +662,10 @@ def main():
                 with torch.no_grad():
                     bb_h = getattr(agent, "bb_head", agent.head)
                     d_lg_bb = bb_h(h1_p) - bb_h(h0_p)
-                loss_path = F.smooth_l1_loss(lg1_p - lg0_p, d_lg_bb)
+                loss_path = (
+                    F.smooth_l1_loss((lg1_p - lg0_p)[:, tc], d_lg_bb[:, tc])
+                    if tc is not None else F.smooth_l1_loss(lg1_p - lg0_p, d_lg_bb)
+                )
                 if hasattr(agent, "predict_grad"):
                     g_p = agent.predict_grad(s0_p, c_p) * infer_mask
                     ds = (s1_p - s0_p) * infer_mask
@@ -732,16 +746,20 @@ def main():
                 else:
                     bce = F.binary_cross_entropy_with_logits(logits, p_b, reduction="none")
                     ent = F.binary_cross_entropy(p_b.clamp(1e-7, 1 - 1e-7), p_b, reduction="none")
-                    kl = (bce - ent).mean()
-                    agree += ((torch.sigmoid(logits) > 0.5) == (p_b > 0.5)).float().mean().item() * len(s_b)
+                    if tc is not None:
+                        kl = (bce - ent)[:, tc].mean()
+                        agree += ((torch.sigmoid(logits[:, tc]) > 0.5) == (p_b[:, tc] > 0.5)).float().sum().item()
+                    else:
+                        kl = (bce - ent).mean()
+                        agree += ((torch.sigmoid(logits) > 0.5) == (p_b > 0.5)).float().mean().item() * len(s_b)
                 val_kl += kl.item() * len(s_b)
-                val_feat += F.l1_loss(h_hat, h_b).item() * len(s_b)
+                val_feat += (F.l1_loss(h_hat, h_b).item() if args.lw_feat > 0 else 0.0) * len(s_b)
                 total += len(s_b)
 
         val_kl /= total
         val_feat /= total
         if val_grad_loader is not None:
-            v_cos, v_lr, v_mae, v_eff = eval_grad_set(agent, val_grad_loader, infer_mask, device)
+            v_cos, v_lr, v_mae, v_eff = eval_grad_set(agent, val_grad_loader, infer_mask, device, single_class=tc)
         else:
             v_cos, v_lr, v_mae, v_eff = 1.0, 0.0, 0.0, 1.0
 
