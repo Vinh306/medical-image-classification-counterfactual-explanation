@@ -73,8 +73,6 @@ def main(argv=None):
     p.add_argument("--steps", type=int, default=50, help="Số bước tối ưu trong StyleSpace")
     p.add_argument("--lr", type=float, default=0.05)
     p.add_argument("--min-res", type=int, default=32, help="Khóa các tầng có độ phân giải < min_res")
-    p.add_argument("--space", default="stylespace", choices=["stylespace", "wplus"], help="Không gian tối ưu phản thực")
-    p.add_argument("--ws-start", type=int, default=6, help="Tầng ws đầu tiên được sửa khi --space wplus")
     p.add_argument("--l1-weight", type=float, default=0.01)
     p.add_argument("--l2-weight", type=float, default=0.01)
     p.add_argument("--preserve-other-weight", type=float, default=0.1)
@@ -138,8 +136,6 @@ def main(argv=None):
         direct_blackbox=a.direct_blackbox,
         early_stop_tol=a.early_stop_tol,
         max_delta=a.max_delta,
-        space=a.space,
-        ws_start=a.ws_start,
     )
 
     flip_n, real_n, cf_n = _run_group(
