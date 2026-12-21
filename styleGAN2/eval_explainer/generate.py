@@ -21,8 +21,8 @@ GROUPS = {
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description="Sinh và vẽ ảnh phản thực tiến triển cho hệ thống StyleGAN2 + StyleSpaceAgent.")
-    p.add_argument("--agent-ckpt", default=None, help="Checkpoint StyleSpaceAgent (bỏ trống nếu dùng --direct-blackbox)")
+    p = argparse.ArgumentParser(description="Sinh và vẽ ảnh phản thực tiến triển cho hệ thống StyleGAN2 + DualHeadGradientAgent.")
+    p.add_argument("--agent-ckpt", default=None, help="Checkpoint DualHeadGradientAgent (bỏ trống nếu dùng --direct-blackbox)")
     p.add_argument("--data", required=True, help="Thư mục ảnh hoặc file .csv")
     p.add_argument("--sg2-ckpt", default=None, help="Ghi đè checkpoint StyleGAN2+Encoder")
     p.add_argument("--blackbox-ckpt", default=None, help="Ghi đè checkpoint hộp đen (mặc định lấy từ agent.pt)")

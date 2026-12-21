@@ -122,15 +122,8 @@ def compute_gradient_alignment(G, E, blackbox, agent, loader, mode, max_samples,
                     if len(pos_c) > 0:
                         target_cls[j] = pos_c[torch.randint(0, len(pos_c), (1,)).item()]
 
-        idx = torch.arange(len(s_det), device=device)
-        if hasattr(agent, "predict_grad"):
-            with torch.no_grad():
-                grad_ag = agent.predict_grad(s_det, target_cls)
-        else:
-            s = s_det.detach().requires_grad_(True)
-            logits_ag = agent(s)
-            out_ag = logits_ag[idx, target_cls].sum()
-            grad_ag = torch.autograd.grad(out_ag, s)[0]
+        with torch.no_grad():
+            grad_ag = agent.predict_grad(s_det, target_cls)
 
         s2 = s_det.detach().requires_grad_(True)
         rec = G.synthesis.render(G.synthesis.vector_to_styles(s2, base_styles), noise_mode="const")
@@ -156,7 +149,7 @@ def compute_gradient_alignment(G, E, blackbox, agent, loader, mode, max_samples,
 
 
 def main():
-    p = argparse.ArgumentParser(description="Đánh giá độ trung thành và chất lượng gradient của StyleSpaceAgent")
+    p = argparse.ArgumentParser(description="Đánh giá độ trung thành và chất lượng gradient của DualHeadGradientAgent")
     p.add_argument("--agent-ckpt", required=True, help="Checkpoint agent.pt từ train_agent.py")
     p.add_argument("--data", required=True, help="Thư mục ảnh hoặc file .csv tập kiểm thử")
     p.add_argument("--csv-path-col", default="path")
@@ -211,7 +204,7 @@ def main():
             G, E, blackbox, agent, grad_loader, mode, args.grad_samples, device, min_res=ck.get("min_res", 16)
         ))
 
-    print("=== Kết quả đánh giá StyleSpaceAgent ===")
+    print("=== Kết quả đánh giá DualHeadGradientAgent ===")
     for k, v in metrics.items():
         print(f"  {k}: {v:.4f}" if isinstance(v, float) else f"  {k}: {v}")
 

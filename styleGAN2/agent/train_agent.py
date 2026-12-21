@@ -7,7 +7,6 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from .agent import (
     DualHeadGradientAgent,
-    SparseFeatureAgent,
     build_layer_mask,
     extract_blackbox_features_and_logits,
     load_ge_from_checkpoint,
@@ -161,12 +160,8 @@ def _sample_classes(B, num_classes, focus, focus_prob, device):
 
 
 def _agent_grad(agent, s_t, c, idx):
-    if hasattr(agent, "predict_grad"):
-        with torch.no_grad():
-            return agent.predict_grad(s_t, c).detach()
-    with torch.enable_grad():
-        s_req = s_t.detach().requires_grad_(True)
-        return torch.autograd.grad(agent(s_req)[idx, c].sum(), s_req)[0].detach()
+    with torch.no_grad():
+        return agent.predict_grad(s_t, c).detach()
 
 
 def rollout_and_label(G, blackbox, ws_all, base_idx, mask, n_steps, lr, record_every, mode, device,
@@ -291,26 +286,17 @@ def grad_match_loss(grad_ag, g_bb, mask, lw_norm, lw_sign):
 
 def eval_grad_set(agent, loader, mask, device):
     agent.eval()
-    bb_head = getattr(agent, "bb_head", agent.head)
     cos_all, lr_all, mae_all, eff_all = [], [], [], []
-    for s_b, c_b, g_b, h_b in loader:
-        s_b, c_b, g_b, h_b = (t.to(device) for t in (s_b, c_b, g_b, h_b))
-        if hasattr(agent, "predict_grad"):
-            with torch.no_grad():
-                lg = agent(s_b)
-                g_ag = agent.predict_grad(s_b, c_b)
-        else:
-            s_b = s_b.requires_grad_(True)
-            with torch.enable_grad():
-                lg = agent(s_b)
-                idx = torch.arange(len(s_b), device=device)
-                g_ag = torch.autograd.grad(lg[idx, c_b].sum(), s_b)[0]
-        ga, gb = g_ag.detach() * mask, g_b * mask
-        cos_all.append(F.cosine_similarity(ga, gb, dim=1).cpu())
-        lr_all.append((ga.norm(dim=1).clamp_min(1e-6).log() - gb.norm(dim=1).clamp_min(1e-6).log()).abs().cpu())
-        eff_all.append(((gb * torch.sign(ga)).sum(dim=1) / gb.abs().sum(dim=1).clamp_min(1e-8)).cpu())
-        with torch.no_grad():
-            mae_all.append((lg.detach() - bb_head(h_b)).abs().mean(dim=1).cpu())
+    with torch.no_grad():
+        for s_b, c_b, g_b, h_b in loader:
+            s_b, c_b, g_b, h_b = (t.to(device) for t in (s_b, c_b, g_b, h_b))
+            lg = agent(s_b)
+            g_ag = agent.predict_grad(s_b, c_b)
+            ga, gb = g_ag * mask, g_b * mask
+            cos_all.append(F.cosine_similarity(ga, gb, dim=1).cpu())
+            lr_all.append((ga.norm(dim=1).clamp_min(1e-6).log() - gb.norm(dim=1).clamp_min(1e-6).log()).abs().cpu())
+            eff_all.append(((gb * torch.sign(ga)).sum(dim=1) / gb.abs().sum(dim=1).clamp_min(1e-8)).cpu())
+            mae_all.append((lg - agent.bb_head(h_b)).abs().mean(dim=1).cpu())
     return tuple(torch.cat(x).mean().item() for x in (cos_all, lr_all, mae_all, eff_all))
 
 
@@ -331,16 +317,11 @@ def main():
     p.add_argument("--n-grad", type=int, default=None, help="(bỏ qua, giữ để tương thích notebook cũ)")
     p.add_argument("--max-delta", type=float, default=1.5, help="Chặn |delta| mỗi tọa độ trong mọi rollout (0 = tắt)")
     p.add_argument("--cache-path", default=None, help="Lưu/nạp dữ liệu sau bước thu thập và rollout teacher (đặt NGOÀI thư mục đồng bộ Hub)")
-    # Kiến trúc
-    p.add_argument("--arch", default="dual_resmlp", choices=["dual_resmlp", "sparse_feature"])
-    p.add_argument("--bottleneck-dim", type=int, default=512)
-    p.add_argument("--bottleneck-depth", type=int, default=2, help="Số lớp ẩn của nhánh phi tuyến")
-    p.add_argument("--dropout", type=float, default=0.0, help="0 để gradient khớp không bị nhiễu bởi dropout")
-    p.add_argument("--softplus-beta", type=float, default=5.0)
+    # Kiến trúc DualHeadGradientAgent
+    p.add_argument("--bottleneck-dim", type=int, default=1024)
+    p.add_argument("--bottleneck-depth", type=int, default=3, help="Số khối ResBlock1D")
+    p.add_argument("--dropout", type=float, default=0.15)
     p.add_argument("--min-scale", type=float, default=0.1)
-    p.add_argument("--no-cap", action="store_true", help="Tắt trần mềm cho đặc trưng")
-    p.add_argument("--cap-pct", type=float, default=0.999)
-    p.add_argument("--cap-margin", type=float, default=1.2)
     # Huấn luyện
     p.add_argument("--min-res", type=int, default=32, help="PHẢI bằng --min-res lúc chạy counterfactual")
     p.add_argument("--epochs", type=int, default=50)
@@ -423,25 +404,14 @@ def main():
 
     feat_dim = H_tr.shape[1]
     num_classes = P_tr.shape[1]
-    if args.arch == "dual_resmlp":
-        agent = DualHeadGradientAgent(
-            G.synthesis.style_space_dim,
-            num_classes,
-            feat_dim=feat_dim,
-            hidden_dim=args.bottleneck_dim,
-            depth=args.bottleneck_depth,
-            dropout=args.dropout,
-        ).to(device)
-    else:
-        agent = SparseFeatureAgent(
-            G.synthesis.style_space_dim,
-            num_classes,
-            feat_dim=feat_dim,
-            bottleneck_dim=args.bottleneck_dim,
-            dropout=args.dropout,
-            softplus_beta=args.softplus_beta,
-            bottleneck_depth=args.bottleneck_depth,
-        ).to(device)
+    agent = DualHeadGradientAgent(
+        G.synthesis.style_space_dim,
+        num_classes,
+        feat_dim=feat_dim,
+        hidden_dim=args.bottleneck_dim,
+        depth=args.bottleneck_depth,
+        dropout=args.dropout,
+    ).to(device)
     agent.set_stats(s_mean.to(device), s_std.to(device), min_scale=args.min_scale)
     agent.set_frozen_head(blackbox.net.classifier)
 
@@ -510,12 +480,6 @@ def main():
         cache = None
     log(f"  tăng logit thật trung bình khi blackbox dẫn đường: {_fmean(gain_bb):.3f}")
     val_grad_loader = DataLoader(TensorDataset(*val_pack), batch_size=64, shuffle=False) if val_pack is not None else None
-
-    if not args.no_cap and hasattr(agent, "set_h_cap"):
-        k = int(args.cap_pct * (len(H_tr) - 1))
-        h_cap = torch.sort(H_tr, dim=0).values[k] * args.cap_margin
-        agent.set_h_cap(h_cap.to(device))
-        log(f"Trần đặc trưng: trung vị h_max={h_cap.median().item():.3f}, lớn nhất={h_cap.max().item():.3f}")
 
     def make_loaders():
         tl = DataLoader(TensorDataset(S_tr, P_tr, H_tr), batch_size=args.batch, shuffle=True)
@@ -600,7 +564,7 @@ def main():
 
             loss_feat = F.l1_loss(h_hat, h_b)
             with torch.no_grad():
-                lg_bb = getattr(agent, "bb_head", agent.head)(h_b)  # head đóng băng = classifier thật, nên đây chính là logit của blackbox
+                lg_bb = agent.bb_head(h_b)  # bb_head đóng băng = classifier thật, nên đây chính là logit của blackbox
             loss_logit = F.smooth_l1_loss(logits, lg_bb)
             loss_l1 = agent.l1_weight_penalty()
             loss = kl + args.lw_feat * loss_feat + args.lw_logit * loss_logit + args.lw_l1 * loss_l1
@@ -611,15 +575,8 @@ def main():
                 except StopIteration:
                     grad_iter = iter(grad_loader)
                     s_g, c_g, g_bb = next(grad_iter)
-                if hasattr(agent, "predict_grad"):
-                    s_g, c_g, g_bb = s_g.to(device), c_g.to(device), g_bb.to(device)
-                    grad_ag = agent.predict_grad(s_g, c_g)
-                else:
-                    s_g = s_g.to(device).requires_grad_(True)
-                    c_g, g_bb = c_g.to(device), g_bb.to(device)
-                    logits_g = agent(s_g)
-                    row_idx = torch.arange(len(s_g), device=device)
-                    grad_ag = torch.autograd.grad(logits_g[row_idx, c_g].sum(), s_g, create_graph=True)[0]
+                s_g, c_g, g_bb = s_g.to(device), c_g.to(device), g_bb.to(device)
+                grad_ag = agent.predict_grad(s_g, c_g)
                 loss_grad, g_cos, g_lr, g_eff = grad_match_loss(grad_ag, g_bb, infer_mask, args.lw_gnorm, args.lw_gsign)
                 loss = loss + args.lw_grad * loss_grad
                 gstats = (loss_grad.item(), g_cos.item(), g_lr.item(), g_eff.item())
@@ -706,7 +663,7 @@ def main():
         )
 
         meta = {
-            "arch": args.arch,
+            "arch": "dual_resmlp",
             "agent": agent.state_dict(),
             "style_dim": G.synthesis.style_space_dim,
             "num_classes": num_classes,
@@ -714,8 +671,6 @@ def main():
             "bottleneck_dim": args.bottleneck_dim,
             "bottleneck_depth": args.bottleneck_depth,
             "dropout": args.dropout,
-            "use_cap": bool(getattr(agent, "use_cap", False)),
-            "softplus_beta": args.softplus_beta,
             "min_res": args.min_res,
             "mode": args.mode,
             "sg2_ckpt": args.sg2_ckpt,

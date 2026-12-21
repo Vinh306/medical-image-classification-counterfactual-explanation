@@ -215,7 +215,7 @@ def generate_counterfactual(
 
             prox_loss = l1_weight * delta.abs().mean() + l2_weight * delta.square().mean()
 
-            if (not direct_blackbox) and hasattr(agent, "predict_grad"):
+            if not direct_blackbox:
                 if mode == "softmax":
                     dL_dlog = torch.autograd.grad(cls_loss, logits, retain_graph=False)[0][:, target_idx].detach()
                     rest_loss = prox_loss
