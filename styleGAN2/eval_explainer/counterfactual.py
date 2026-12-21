@@ -96,6 +96,7 @@ def generate_counterfactual(
     residual=False,
     calibrate_every=0,
     max_delta=None,
+    return_trajectory=False,
 ):
     """eot: tối ưu với blur/resize/nhiễu/dịch ngẫu nhiên để buộc thay đổi bền (cần direct_blackbox, nên tăng steps).
     residual: ảnh đầu ra = x + G(s_cf) - G(s_0), giữ nguyên chi tiết ảnh gốc mà bản tái tạo làm mất (cần direct_blackbox).
@@ -168,6 +169,7 @@ def generate_counterfactual(
 
     num_classes = p0.shape[1]
     other_cols = [c for c in range(num_classes) if c != target_idx]
+    traj_s = [s0.detach()] if return_trajectory else None
 
     with torch.enable_grad():
         for step in range(steps):
@@ -241,7 +243,12 @@ def generate_counterfactual(
             opt.step()
             if max_delta:
                 delta.data.clamp_(-max_delta, max_delta)  # vùng tin cậy, khớp với miền huấn luyện của agent
+            if traj_s is not None:
+                traj_s.append((s0 + delta.detach() * mask).detach())
 
     with torch.no_grad():
         s_final = s0 + delta.detach() * mask
-        return _img(s_final).clamp(-1.0, 1.0)
+        img_final = _img(s_final).clamp(-1.0, 1.0)
+        if return_trajectory:
+            return img_final, torch.stack(traj_s, dim=1), base_styles
+        return img_final

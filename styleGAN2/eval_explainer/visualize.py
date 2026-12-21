@@ -7,20 +7,75 @@ from .counterfactual import blackbox_prob, generate_counterfactual
 DEFAULT_LEVELS = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 1.0]
 
 
+def _densify_trajectory(traj, sub_steps=2):
+    if sub_steps <= 1 or traj.shape[0] < 2:
+        return traj
+    alphas = torch.linspace(0.0, 1.0, sub_steps + 1, device=traj.device, dtype=traj.dtype)[:-1]
+    parts = [traj[:-1].unsqueeze(1) + alphas.view(1, -1, 1) * (traj[1:] - traj[:-1]).unsqueeze(1)]
+    return torch.cat([parts[0].reshape(-1, traj.shape[1]), traj[-1:]], dim=0)
+
+
+def _render_styles(G, base_styles, s_batch, noise_mode="const"):
+    b = s_batch.shape[0]
+    base_b = [st.expand(b, -1) if st.shape[0] == 1 else st for st in base_styles]
+    return G.synthesis.render(G.synthesis.vector_to_styles(s_batch, base_b), noise_mode=noise_mode).clamp(-1.0, 1.0)
+
+
+def _score_trajectory(G, blackbox, base_styles, traj, target_idx, noise_mode="const", batch_size=32):
+    probs = []
+    with torch.no_grad():
+        for i in range(0, traj.shape[0], batch_size):
+            imgs = _render_styles(G, base_styles, traj[i:i + batch_size], noise_mode=noise_mode)
+            probs.append(blackbox_prob(blackbox, imgs, target_idx))
+    return torch.cat(probs, dim=0)
+
+
 def progressive_counterfactuals(G, E, agent, blackbox, x_m11, target_idx, mode="bernoulli", levels=None, opt_cfg=None):
+    """Chỉ tối ưu 2 lần về 0.0 và 1.0, nội suy mịn quỹ đạo rồi dùng forward blackbox nhặt từng mốc khớp nhất."""
     levels = levels or DEFAULT_LEVELS
     opt_cfg = opt_cfg or {}
-    outs = []
-    for c in levels:
-        xc_m11 = generate_counterfactual(
-            G, E, agent, x_m11, target_idx=target_idx, target_prob=c, mode=mode, blackbox=blackbox, **opt_cfg
+    traj_cfg = dict(opt_cfg)
+    traj_cfg["early_stop_tol"] = 0.0
+    noise_mode = traj_cfg.get("noise_mode", "const")
+
+    all_xcs, all_preds, all_fx = [], [], []
+    for b in range(x_m11.shape[0]):
+        xb = x_m11[b:b + 1]
+        _, traj_neg, base_styles = generate_counterfactual(
+            G, E, agent, xb, target_idx=target_idx, target_prob=0.0,
+            mode=mode, blackbox=blackbox, return_trajectory=True, **traj_cfg,
         )
-        outs.append((xc_m11 + 1.0) * 0.5)
-    xcs01 = torch.stack(outs, dim=1)
-    with torch.no_grad():
-        preds = torch.stack([blackbox_prob(blackbox, o * 2.0 - 1.0, target_idx) for o in outs], dim=1)
-        fx = blackbox_prob(blackbox, x_m11, target_idx)
-    return xcs01, preds, fx
+        _, traj_pos, _ = generate_counterfactual(
+            G, E, agent, xb, target_idx=target_idx, target_prob=1.0,
+            mode=mode, blackbox=blackbox, return_trajectory=True, **traj_cfg,
+        )
+
+        cand_neg = _densify_trajectory(traj_neg[0], sub_steps=2)
+        cand_pos = _densify_trajectory(traj_pos[0], sub_steps=2)
+        probs_neg = _score_trajectory(G, blackbox, base_styles, cand_neg, target_idx, noise_mode=noise_mode)
+        probs_pos = _score_trajectory(G, blackbox, base_styles, cand_pos, target_idx, noise_mode=noise_mode)
+
+        with torch.no_grad():
+            fx = blackbox_prob(blackbox, xb, target_idx)
+            fx_val = fx[0].item()
+
+            chosen_s = []
+            for c in levels:
+                if c <= fx_val:
+                    idx = torch.argmin((probs_neg - c).abs())
+                    chosen_s.append(cand_neg[idx])
+                else:
+                    idx = torch.argmin((probs_pos - c).abs())
+                    chosen_s.append(cand_pos[idx])
+
+            s_chosen = torch.stack(chosen_s, dim=0)
+            imgs_chosen = _render_styles(G, base_styles, s_chosen, noise_mode=noise_mode)
+            preds = blackbox_prob(blackbox, imgs_chosen, target_idx)
+            all_xcs.append((imgs_chosen + 1.0) * 0.5)
+            all_preds.append(preds)
+            all_fx.append(fx[0])
+
+    return torch.stack(all_xcs, dim=0), torch.stack(all_preds, dim=0), torch.stack(all_fx, dim=0)
 
 
 def difference_map(xcs01):
