@@ -42,7 +42,6 @@ def _collect_agent_trajectories(
     focus=None,
     focus_prob=0.5,
 ):
-    """Chạy rollout thực tế bằng predict_grad của base agent (tắt early stop) và gán nhãn bằng forward blackbox."""
     S, P, C = [], [], []
     for i in range(0, len(base_idx), batch):
         ws_b = ws_all[base_idx[i:i + batch]].to(device)

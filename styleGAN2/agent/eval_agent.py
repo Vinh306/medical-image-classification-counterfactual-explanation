@@ -122,6 +122,7 @@ def compute_gradient_alignment(G, E, blackbox, agent, loader, mode, max_samples,
                     if len(pos_c) > 0:
                         target_cls[j] = pos_c[torch.randint(0, len(pos_c), (1,)).item()]
 
+        idx = torch.arange(len(s_det), device=device)
         with torch.no_grad():
             grad_ag = agent.predict_grad(s_det, target_cls)
 
