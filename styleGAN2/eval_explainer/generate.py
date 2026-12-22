@@ -44,7 +44,7 @@ def main(argv=None):
     p.add_argument("--noise-mode", default="const", choices=["const", "random"])
     p.add_argument("--early-stop-tol", type=float, default=0.02, help="Ngưỡng dừng sớm khi |p - target_prob| < tol (<= 0 để tắt)")
     p.add_argument("--max-delta", type=float, default=None, help="Chặn |delta| mỗi tọa độ (nên khớp --max-delta lúc train agent)")
-    p.add_argument("--selection-mode", default="2pole_bb", choices=["2pole_bb", "per_level"], help="2pole_bb: 2 cực + blackbox chọn mốc; per_level: thuần Agent từng mốc")
+    p.add_argument("--selection-mode", default="2pole_bb", choices=["2pole_bb", "2pole_agent"], help="2pole_bb: 2 cực + blackbox chọn mốc; 2pole_agent: 2 cực + agent chọn mốc")
     p.add_argument("--no-ema", action="store_true")
     p.add_argument("--out-dir", default="vis_explainer")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")

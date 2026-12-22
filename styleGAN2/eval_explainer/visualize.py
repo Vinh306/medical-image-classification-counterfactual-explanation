@@ -30,23 +30,25 @@ def _score_trajectory(G, blackbox, base_styles, traj, target_idx, noise_mode="co
     return torch.cat(probs, dim=0)
 
 
+def _score_trajectory_agent(agent, traj, target_idx, mode="bernoulli", batch_size=256):
+    probs = []
+    with torch.no_grad():
+        for i in range(0, traj.shape[0], batch_size):
+            logits = agent(traj[i:i + batch_size])
+            p = torch.softmax(logits, dim=1) if mode == "softmax" else torch.sigmoid(logits)
+            probs.append(p[:, target_idx])
+    return torch.cat(probs, dim=0)
+
+
 def progressive_counterfactuals(G, E, agent, blackbox, x_m11, target_idx, mode="bernoulli", levels=None, opt_cfg=None, selection_mode="2pole_bb"):
-    """Sinh chuỗi ảnh phản thực theo '2pole_bb' (2 cực + forward blackbox nhặt mốc) hoặc 'per_level' (thuần Agent từng mốc)."""
+    """Chạy 2 cực (0.0 và 1.0), nội suy mịn quỹ đạo rồi chọn mốc theo '2pole_bb' (blackbox) hoặc '2pole_agent' (agent)."""
+    if selection_mode not in ("2pole_bb", "2pole_agent"):
+        raise ValueError(f"selection_mode không hợp lệ: '{selection_mode}'. Chọn '2pole_bb' hoặc '2pole_agent'.")
+    if selection_mode == "2pole_agent" and agent is None:
+        raise ValueError("selection_mode='2pole_agent' yêu cầu truyền agent.")
+
     levels = levels or DEFAULT_LEVELS
     opt_cfg = opt_cfg or {}
-    if selection_mode == "per_level":
-        outs = []
-        for c in levels:
-            xc_m11 = generate_counterfactual(
-                G, E, agent, x_m11, target_idx=target_idx, target_prob=c, mode=mode, blackbox=blackbox, **opt_cfg
-            )
-            outs.append((xc_m11 + 1.0) * 0.5)
-        xcs01 = torch.stack(outs, dim=1)
-        with torch.no_grad():
-            preds = torch.stack([blackbox_prob(blackbox, o * 2.0 - 1.0, target_idx) for o in outs], dim=1)
-            fx = blackbox_prob(blackbox, x_m11, target_idx)
-        return xcs01, preds, fx
-
     traj_cfg = dict(opt_cfg)
     traj_cfg["early_stop_tol"] = 0.0
     noise_mode = traj_cfg.get("noise_mode", "const")
@@ -65,16 +67,21 @@ def progressive_counterfactuals(G, E, agent, blackbox, x_m11, target_idx, mode="
 
         cand_neg = _densify_trajectory(traj_neg[0], sub_steps=2)
         cand_pos = _densify_trajectory(traj_pos[0], sub_steps=2)
-        probs_neg = _score_trajectory(G, blackbox, base_styles, cand_neg, target_idx, noise_mode=noise_mode)
-        probs_pos = _score_trajectory(G, blackbox, base_styles, cand_pos, target_idx, noise_mode=noise_mode)
 
         with torch.no_grad():
             fx = blackbox_prob(blackbox, xb, target_idx)
-            fx_val = fx[0].item()
+            if selection_mode == "2pole_bb":
+                probs_neg = _score_trajectory(G, blackbox, base_styles, cand_neg, target_idx, noise_mode=noise_mode)
+                probs_pos = _score_trajectory(G, blackbox, base_styles, cand_pos, target_idx, noise_mode=noise_mode)
+                split_val = fx[0].item()
+            else:
+                probs_neg = _score_trajectory_agent(agent, cand_neg, target_idx, mode=mode)
+                probs_pos = _score_trajectory_agent(agent, cand_pos, target_idx, mode=mode)
+                split_val = probs_neg[0].item()
 
             chosen_s = []
             for c in levels:
-                if c <= fx_val:
+                if c <= split_val:
                     idx = torch.argmin((probs_neg - c).abs())
                     chosen_s.append(cand_neg[idx])
                 else:
