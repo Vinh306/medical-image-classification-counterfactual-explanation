@@ -30,10 +30,23 @@ def _score_trajectory(G, blackbox, base_styles, traj, target_idx, noise_mode="co
     return torch.cat(probs, dim=0)
 
 
-def progressive_counterfactuals(G, E, agent, blackbox, x_m11, target_idx, mode="bernoulli", levels=None, opt_cfg=None):
-    """Chỉ tối ưu 2 lần về 0.0 và 1.0, nội suy mịn quỹ đạo rồi dùng forward blackbox nhặt từng mốc khớp nhất."""
+def progressive_counterfactuals(G, E, agent, blackbox, x_m11, target_idx, mode="bernoulli", levels=None, opt_cfg=None, selection_mode="2pole_bb"):
+    """Sinh chuỗi ảnh phản thực theo '2pole_bb' (2 cực + forward blackbox nhặt mốc) hoặc 'per_level' (thuần Agent từng mốc)."""
     levels = levels or DEFAULT_LEVELS
     opt_cfg = opt_cfg or {}
+    if selection_mode == "per_level":
+        outs = []
+        for c in levels:
+            xc_m11 = generate_counterfactual(
+                G, E, agent, x_m11, target_idx=target_idx, target_prob=c, mode=mode, blackbox=blackbox, **opt_cfg
+            )
+            outs.append((xc_m11 + 1.0) * 0.5)
+        xcs01 = torch.stack(outs, dim=1)
+        with torch.no_grad():
+            preds = torch.stack([blackbox_prob(blackbox, o * 2.0 - 1.0, target_idx) for o in outs], dim=1)
+            fx = blackbox_prob(blackbox, x_m11, target_idx)
+        return xcs01, preds, fx
+
     traj_cfg = dict(opt_cfg)
     traj_cfg["early_stop_tol"] = 0.0
     noise_mode = traj_cfg.get("noise_mode", "const")

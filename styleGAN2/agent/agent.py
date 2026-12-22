@@ -67,8 +67,9 @@ class ResBlock1D(nn.Module):
 class DualHeadGradientAgent(nn.Module):
     """ResMLP 2 đầu: dự đoán đồng thời logits(s) và trực tiếp vector gradient g_hat(s, c) không cần đạo hàm bậc 2."""
 
-    def __init__(self, style_dim, num_classes, feat_dim=1024, hidden_dim=1024, depth=3, dropout=0.0):
+    def __init__(self, style_dim, num_classes, feat_dim=1024, hidden_dim=1024, depth=3, dropout=0.0, head_depth=1):
         super().__init__()
+        self.head_depth = int(head_depth)
         self.register_buffer("s_mean", torch.zeros(style_dim))
         self.register_buffer("s_scale", torch.ones(style_dim))
         self.register_buffer("active_mask", torch.ones(style_dim))
@@ -78,7 +79,12 @@ class DualHeadGradientAgent(nn.Module):
         self.out_norm = nn.Sequential(nn.LayerNorm(hidden_dim), nn.SiLU())
 
         self.feat_head = nn.Linear(hidden_dim, feat_dim)
-        self.head = nn.Linear(hidden_dim, num_classes)
+        if self.head_depth <= 1:
+            self.head = nn.Linear(hidden_dim, num_classes)
+        else:
+            layers = [ResBlock1D(hidden_dim, dropout) for _ in range(self.head_depth - 1)]
+            layers.extend([nn.LayerNorm(hidden_dim), nn.SiLU(), nn.Linear(hidden_dim, num_classes)])
+            self.head = nn.Sequential(*layers)
         self.bb_head = nn.Linear(feat_dim, num_classes)
         self.bb_head.requires_grad_(False)
 
@@ -158,6 +164,7 @@ def load_agent_from_checkpoint(ck, device):
         hidden_dim=ck.get("bottleneck_dim", 1024),
         depth=ck.get("bottleneck_depth", 3),
         dropout=ck.get("dropout", 0.0),
+        head_depth=ck.get("head_depth", 1),
     ).to(device).eval()
     agent.load_state_dict(dict(ck["agent"]))
     agent.requires_grad_(False)
