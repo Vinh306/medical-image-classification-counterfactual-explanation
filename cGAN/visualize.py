@@ -37,7 +37,7 @@ def save_strip_png(path: str, x01, xcs, preds, fx):
 def save_grid_png(path: str, x01, xcs, preds, fx, ncols=6, gap=8):
     gray = lambda t: t.detach().cpu().repeat(3, 1, 1)
     d = difference_map(xcs[None])[0]
-    tiles = [gray(x01)] + [gray(t) for t in xcs] + [0.4 * gray(x01) + 0.6 * _heat(d)]
+    tiles = [gray(x01)] + [gray(t) for t in xcs] + [_heat(d)]
     c_vals = bin_center(torch.arange(N_BINS)).tolist()
     names = [f"Input f={fx:.2f}"] + [f"c={c:.2f} f={p:.2f}" for c, p in zip(c_vals, preds.tolist())]
     names.append("|x(c=0)-x(c=1)|")

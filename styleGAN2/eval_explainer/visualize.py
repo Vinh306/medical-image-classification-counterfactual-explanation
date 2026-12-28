@@ -122,7 +122,7 @@ def save_strip_png(path: str, x01, xcs01, preds, fx, levels=None):
 def save_grid_png(path: str, x01, xcs01, preds, fx, levels=None, ncols=6, gap=8):
     levels = levels or DEFAULT_LEVELS
     d = difference_map(xcs01[None])[0]
-    tiles = [_to_rgb(x01)] + [_to_rgb(t) for t in xcs01] + [0.4 * _to_rgb(x01) + 0.6 * _heat(d)]
+    tiles = [_to_rgb(x01)] + [_to_rgb(t) for t in xcs01] + [_heat(d)]
     names = [f"Input f={fx:.2f}"] + [f"c={c:.2f} f={p:.2f}" for c, p in zip(levels, preds.tolist())]
     names.append("|x(c=0)-x(c=1)|")
 
