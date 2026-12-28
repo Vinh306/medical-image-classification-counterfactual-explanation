@@ -318,8 +318,10 @@ def main():
     p.add_argument("--max-delta", type=float, default=1.5, help="Chặn |delta| mỗi tọa độ trong mọi rollout (0 = tắt)")
     p.add_argument("--cache-path", default=None, help="Lưu/nạp dữ liệu sau bước thu thập và rollout teacher (đặt NGOÀI thư mục đồng bộ Hub)")
     # Kiến trúc DualHeadGradientAgent
-    p.add_argument("--bottleneck-dim", type=int, default=1024)
-    p.add_argument("--bottleneck-depth", type=int, default=3, help="Số khối ResBlock1D")
+    p.add_argument("--bottleneck-dim", type=int, default=384)
+    p.add_argument("--bottleneck-depth", type=int, default=2, help="Số khối ResBlock1D")
+    p.add_argument("--proj-rank", type=int, default=192, help="Hạng nút cổ chai Low-Rank cho in_proj & grad_mlp (0 = tắt)")
+    p.add_argument("--block-ratio", type=float, default=0.5, help="Tỉ lệ nén chiều ẩn trong ResBlock1D (1.0 = không nén)")
     p.add_argument("--dropout", type=float, default=0.15)
     p.add_argument("--min-scale", type=float, default=0.1)
     # Huấn luyện
@@ -404,6 +406,7 @@ def main():
 
     feat_dim = H_tr.shape[1]
     num_classes = P_tr.shape[1]
+    proj_rank = args.proj_rank if args.proj_rank > 0 else None
     agent = DualHeadGradientAgent(
         G.synthesis.style_space_dim,
         num_classes,
@@ -411,9 +414,15 @@ def main():
         hidden_dim=args.bottleneck_dim,
         depth=args.bottleneck_depth,
         dropout=args.dropout,
+        proj_rank=proj_rank,
+        block_ratio=args.block_ratio,
     ).to(device)
     agent.set_stats(s_mean.to(device), s_std.to(device), min_scale=args.min_scale)
     agent.set_frozen_head(blackbox.net.classifier)
+    n_tot = sum(p_.numel() for p_ in agent.parameters())
+    n_tr = sum(p_.numel() for p_ in agent.parameters() if p_.requires_grad)
+    log(f"Khởi tạo Agent: total_params={n_tot:,} ({n_tot/1e6:.2f}M), trainable={n_tr:,} ({n_tr/1e6:.2f}M) | "
+        f"H={args.bottleneck_dim}, depth={args.bottleneck_depth}, proj_rank={proj_rank}, block_ratio={args.block_ratio}")
 
     # Mask các chiều được phép sửa: GIỐNG HỆT lúc chạy counterfactual
     infer_mask = agent.active_mask * build_layer_mask(G.synthesis, min_res=args.min_res, device=device)
@@ -670,6 +679,8 @@ def main():
             "feat_dim": feat_dim,
             "bottleneck_dim": args.bottleneck_dim,
             "bottleneck_depth": args.bottleneck_depth,
+            "proj_rank": proj_rank,
+            "block_ratio": args.block_ratio,
             "dropout": args.dropout,
             "min_res": args.min_res,
             "mode": args.mode,

@@ -48,16 +48,17 @@ def build_layer_mask(synthesis_net, min_res=32, device="cuda"):
 
 
 class ResBlock1D(nn.Module):
-    def __init__(self, dim, dropout=0.1):
+    def __init__(self, dim, dropout=0.1, block_ratio=1.0):
         super().__init__()
+        mid_dim = max(1, int(round(dim * float(block_ratio))))
         self.block = nn.Sequential(
             nn.LayerNorm(dim),
             nn.SiLU(),
             nn.Dropout(dropout),
-            nn.Linear(dim, dim),
-            nn.LayerNorm(dim),
+            nn.Linear(dim, mid_dim),
+            nn.LayerNorm(mid_dim),
             nn.SiLU(),
-            nn.Linear(dim, dim),
+            nn.Linear(mid_dim, dim),
         )
 
     def forward(self, x):
@@ -67,37 +68,62 @@ class ResBlock1D(nn.Module):
 class DualHeadGradientAgent(nn.Module):
     """ResMLP 2 đầu: dự đoán đồng thời logits(s) và trực tiếp vector gradient g_hat(s, c) không cần đạo hàm bậc 2."""
 
-    def __init__(self, style_dim, num_classes, feat_dim=1024, hidden_dim=1024, depth=3, dropout=0.0, head_depth=1):
+    def __init__(
+        self,
+        style_dim,
+        num_classes,
+        feat_dim=1024,
+        hidden_dim=384,
+        depth=2,
+        dropout=0.0,
+        head_depth=1,
+        proj_rank=192,
+        block_ratio=0.5,
+    ):
         super().__init__()
         self.head_depth = int(head_depth)
         self.register_buffer("s_mean", torch.zeros(style_dim))
         self.register_buffer("s_scale", torch.ones(style_dim))
         self.register_buffer("active_mask", torch.ones(style_dim))
 
-        self.in_proj = nn.Linear(style_dim, hidden_dim)
-        self.blocks = nn.ModuleList([ResBlock1D(hidden_dim, dropout) for _ in range(depth)])
+        use_low_rank = proj_rank is not None and int(proj_rank) > 0
+        if use_low_rank:
+            r = int(proj_rank)
+            self.in_proj = nn.Sequential(
+                nn.Linear(style_dim, r),
+                nn.LayerNorm(r),
+                nn.SiLU(),
+                nn.Linear(r, hidden_dim),
+            )
+        else:
+            self.in_proj = nn.Linear(style_dim, hidden_dim)
+
+        self.blocks = nn.ModuleList(
+            [ResBlock1D(hidden_dim, dropout, block_ratio=block_ratio) for _ in range(depth)]
+        )
         self.out_norm = nn.Sequential(nn.LayerNorm(hidden_dim), nn.SiLU())
 
         self.feat_head = nn.Linear(hidden_dim, feat_dim)
         if self.head_depth <= 1:
             self.head = nn.Linear(hidden_dim, num_classes)
         else:
-            layers = [ResBlock1D(hidden_dim, dropout) for _ in range(self.head_depth - 1)]
+            layers = [ResBlock1D(hidden_dim, dropout, block_ratio=block_ratio) for _ in range(self.head_depth - 1)]
             layers.extend([nn.LayerNorm(hidden_dim), nn.SiLU(), nn.Linear(hidden_dim, num_classes)])
             self.head = nn.Sequential(*layers)
         self.bb_head = nn.Linear(feat_dim, num_classes)
         self.bb_head.requires_grad_(False)
 
         self.class_emb = nn.Embedding(num_classes, hidden_dim)
+        grad_mid = int(proj_rank) if use_low_rank else hidden_dim
         self.grad_mlp = nn.Sequential(
             nn.LayerNorm(hidden_dim),
             nn.SiLU(),
             nn.Dropout(dropout),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
+            nn.Linear(hidden_dim, grad_mid),
+            nn.LayerNorm(grad_mid),
             nn.SiLU(),
             nn.Dropout(dropout),
-            nn.Linear(hidden_dim, style_dim),
+            nn.Linear(grad_mid, style_dim),
         )
 
     def set_stats(self, mean, std, active_thresh=1e-2, min_scale=0.1):
@@ -112,7 +138,8 @@ class DualHeadGradientAgent(nn.Module):
         self.bb_head.requires_grad_(False)
 
     def l1_weight_penalty(self):
-        return self.in_proj.weight.abs().mean()
+        w = self.in_proj[0].weight if isinstance(self.in_proj, nn.Sequential) else self.in_proj.weight
+        return w.abs().mean()
 
     def _encode(self, s):
         x = ((s - self.s_mean) / self.s_scale) * self.active_mask
@@ -165,6 +192,8 @@ def load_agent_from_checkpoint(ck, device):
         depth=ck.get("bottleneck_depth", 3),
         dropout=ck.get("dropout", 0.0),
         head_depth=ck.get("head_depth", 1),
+        proj_rank=ck.get("proj_rank", None),
+        block_ratio=ck.get("block_ratio", 1.0),
     ).to(device).eval()
     agent.load_state_dict(dict(ck["agent"]))
     agent.requires_grad_(False)

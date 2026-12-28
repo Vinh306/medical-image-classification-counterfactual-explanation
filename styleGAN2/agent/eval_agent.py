@@ -81,6 +81,9 @@ def compute_fidelity_metrics(logits_ag, p_bb, mode):
     mae = diff.abs().mean().item()
     rmse = diff.square().mean().sqrt().item()
     pearson_r = _pearson_per_class(p_ag, p_bb)
+    mid = (p_bb > 0.05) & (p_bb < 0.95)
+    mid_count = int(mid.sum().item())
+    mid_mae = diff.abs()[mid].mean().item() if mid_count > 0 else float("nan")
 
     return {
         "kl_div": kl,
@@ -89,6 +92,8 @@ def compute_fidelity_metrics(logits_ag, p_bb, mode):
         "macro_f1": macro_f1,
         "cohen_kappa": cohen_kappa,
         "mae": mae,
+        "mid_mae": mid_mae,
+        "mid_count": mid_count,
         "rmse": rmse,
         "pearson_r": pearson_r,
     }

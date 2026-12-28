@@ -235,6 +235,8 @@ def main(argv=None):
         depth=ck_base.get("bottleneck_depth", 3),
         dropout=args.head_dropout,
         head_depth=args.head_depth,
+        proj_rank=ck_base.get("proj_rank", None),
+        block_ratio=ck_base.get("block_ratio", 1.0),
     ).to(device)
     base_sd = dict(ck_base["agent"])
     if args.head_depth != ck_base.get("head_depth", 1):
@@ -304,6 +306,8 @@ def main(argv=None):
             "feat_dim": ck_base.get("feat_dim", 1024),
             "bottleneck_dim": ck_base.get("bottleneck_dim", 1024),
             "bottleneck_depth": ck_base.get("bottleneck_depth", 3),
+            "proj_rank": ck_base.get("proj_rank", None),
+            "block_ratio": ck_base.get("block_ratio", 1.0),
             "head_depth": args.head_depth,
             "epoch": ep,
             "best_val": best_mid,
