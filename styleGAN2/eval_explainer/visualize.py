@@ -98,8 +98,11 @@ def progressive_counterfactuals(G, E, agent, blackbox, x_m11, target_idx, mode="
     return torch.stack(all_xcs, dim=0), torch.stack(all_preds, dim=0), torch.stack(all_fx, dim=0)
 
 
-def difference_map(xcs01):
+def difference_map(xcs01, blur_kernel=17, blur_sigma=5.0):
+    import torchvision.transforms.functional as TF
     d = (xcs01[:, 0] - xcs01[:, -1]).abs().mean(dim=1, keepdim=True)
+    if blur_kernel > 1 and blur_sigma > 0:
+        d = TF.gaussian_blur(d, [blur_kernel, blur_kernel], [blur_sigma, blur_sigma])
     return d / d.amax(dim=(1, 2, 3), keepdim=True).clamp_min(1e-8)
 
 
@@ -122,7 +125,7 @@ def save_strip_png(path: str, x01, xcs01, preds, fx, levels=None):
 def save_grid_png(path: str, x01, xcs01, preds, fx, levels=None, ncols=6, gap=8):
     levels = levels or DEFAULT_LEVELS
     d = difference_map(xcs01[None])[0]
-    tiles = [_to_rgb(x01)] + [_to_rgb(t) for t in xcs01] + [_heat(d)]
+    tiles = [_to_rgb(x01)] + [_to_rgb(t) for t in xcs01] + [0.4 * _to_rgb(x01) + 0.6 * _heat(d)]
     names = [f"Input f={fx:.2f}"] + [f"c={c:.2f} f={p:.2f}" for c, p in zip(levels, preds.tolist())]
     names.append("|x(c=0)-x(c=1)|")
 
