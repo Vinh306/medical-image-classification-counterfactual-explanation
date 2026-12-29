@@ -40,15 +40,30 @@ def _score_trajectory_agent(agent, traj, target_idx, mode="bernoulli", batch_siz
     return torch.cat(probs, dim=0)
 
 
-def progressive_counterfactuals(G, E, agent, blackbox, x_m11, target_idx, mode="bernoulli", levels=None, opt_cfg=None, selection_mode="2pole_bb"):
-    """Chạy 2 cực (0.0 và 1.0), nội suy mịn quỹ đạo rồi chọn mốc theo '2pole_bb' (blackbox) hoặc '2pole_agent' (agent)."""
-    if selection_mode not in ("2pole_bb", "2pole_agent"):
-        raise ValueError(f"selection_mode không hợp lệ: '{selection_mode}'. Chọn '2pole_bb' hoặc '2pole_agent'.")
+def progressive_counterfactuals(G, E, agent, blackbox, x_m11, target_idx, mode="bernoulli", levels=None, opt_cfg=None, selection_mode="per_level"):
+    """Sinh phản thực theo từng mốc levels: 'per_level' (tối ưu trực tiếp từ s_0 tới từng mốc c), '2pole_bb', hoặc '2pole_agent'."""
+    if selection_mode not in ("per_level", "2pole_bb", "2pole_agent"):
+        raise ValueError(f"selection_mode không hợp lệ: '{selection_mode}'. Chọn 'per_level', '2pole_bb' hoặc '2pole_agent'.")
     if selection_mode == "2pole_agent" and agent is None:
         raise ValueError("selection_mode='2pole_agent' yêu cầu truyền agent.")
 
     levels = levels or DEFAULT_LEVELS
     opt_cfg = opt_cfg or {}
+
+    if selection_mode == "per_level":
+        xcs, preds = [], []
+        with torch.no_grad():
+            fx = blackbox_prob(blackbox, x_m11, target_idx)
+        for c in levels:
+            xc = generate_counterfactual(
+                G, E, agent, x_m11, target_idx=target_idx, target_prob=float(c),
+                mode=mode, blackbox=blackbox, **opt_cfg,
+            )
+            with torch.no_grad():
+                p = blackbox_prob(blackbox, xc, target_idx)
+            xcs.append((xc + 1.0) * 0.5)
+            preds.append(p)
+        return torch.stack(xcs, dim=1), torch.stack(preds, dim=1), fx
     traj_cfg = dict(opt_cfg)
     traj_cfg["early_stop_tol"] = 0.0
     noise_mode = traj_cfg.get("noise_mode", "const")
