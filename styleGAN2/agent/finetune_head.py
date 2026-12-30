@@ -23,7 +23,6 @@ def _encode_images_to_ws(E, loader, device):
     return torch.cat(ws_list, dim=0)
 
 
-@torch.no_grad()
 def _collect_agent_trajectories(
     G,
     blackbox,
@@ -41,20 +40,29 @@ def _collect_agent_trajectories(
     max_delta=None,
     focus=None,
     focus_prob=0.5,
+    l1_weight=0.01,
+    l2_weight=0.05,
+    preserve_other_weight=0.1,
 ):
     S, P, C = [], [], []
+    fc = torch.tensor(focus, device=device) if focus else None
     for i in range(0, len(base_idx), batch):
         ws_b = ws_all[base_idx[i:i + batch]].to(device)
         B = len(ws_b)
-        base_styles = [st.detach() for st in G.synthesis.compute_styles(ws_b)]
-        s0 = G.synthesis.styles_to_vector(base_styles).detach()
+        with torch.no_grad():
+            base_styles = [st.detach() for st in G.synthesis.compute_styles(ws_b)]
+            s0 = G.synthesis.styles_to_vector(base_styles).detach()
+            logits0 = agent(s0)
+            p0 = torch.softmax(logits0, dim=1) if mode == "softmax" else torch.sigmoid(logits0)
 
-        c = torch.randint(0, num_classes, (B,), device=device)
-        if focus:
-            fc = torch.tensor(focus, device=device)
-            pick = torch.rand(B, device=device) < focus_prob
-            c = torch.where(pick, fc[torch.randint(0, len(fc), (B,), device=device)], c)
-        sign = torch.randint(0, 2, (B, 1), device=device).float() * 2.0 - 1.0
+        if fc is not None and torch.rand(1, device=device).item() < focus_prob:
+            target_idx = int(fc[torch.randint(0, len(fc), (1,), device=device)].item())
+        else:
+            target_idx = int(torch.randint(0, num_classes, (1,), device=device).item())
+
+        t_prob = torch.empty(B, device=device).uniform_(0.0, 1.0).clamp(1e-4, 1.0 - 1e-4)
+        other_cols = [col for col in range(num_classes) if col != target_idx]
+        c_tensor = torch.full((B,), target_idx, dtype=torch.long)
 
         delta = torch.zeros_like(s0, requires_grad=True)
         opt = torch.optim.Adam([delta], lr=lr)
@@ -62,18 +70,47 @@ def _collect_agent_trajectories(
         for t in range(steps + 1):
             s_t = s0 + delta.detach() * mask
             if t == 0 or t % record_every == 0:
-                imgs = G.synthesis.render(G.synthesis.vector_to_styles(s_t, base_styles), noise_mode="const")
-                logits_bb = blackbox.net(blackbox._prep(imgs))
-                p_bb = torch.softmax(logits_bb, dim=1) if mode == "softmax" else torch.sigmoid(logits_bb)
+                with torch.no_grad():
+                    imgs = G.synthesis.render(G.synthesis.vector_to_styles(s_t, base_styles), noise_mode="const")
+                    logits_bb = blackbox.net(blackbox._prep(imgs))
+                    p_bb = torch.softmax(logits_bb, dim=1) if mode == "softmax" else torch.sigmoid(logits_bb)
                 S.append(s_t.cpu())
                 P.append(p_bb.cpu())
-                C.append(c.cpu())
+                C.append(c_tensor)
 
             if t == steps:
                 break
-            drive = agent.predict_grad(s_t, c)
-            delta.grad = -(sign * drive) * mask
+
             with torch.enable_grad():
+                s = s0 + delta * mask
+                logits = agent(s)
+                prox_loss = l1_weight * delta.abs().mean() + l2_weight * delta.square().mean()
+                if mode == "softmax":
+                    p_other0 = p0[:, other_cols]
+                    p_other_sum = p_other0.sum(dim=1, keepdim=True).clamp_min(1e-6)
+                    target_dist = torch.zeros_like(p0)
+                    target_dist[:, target_idx] = t_prob
+                    if other_cols:
+                        target_dist[:, other_cols] = (1.0 - t_prob.unsqueeze(1)) * (p_other0 / p_other_sum)
+                    cls_loss = -(target_dist * F.log_softmax(logits, dim=1)).sum(dim=1).mean()
+                    dL_dlog = torch.autograd.grad(cls_loss, logits, retain_graph=False)[0][:, target_idx].detach()
+                    rest_loss = prox_loss
+                else:
+                    target_cls_loss = F.binary_cross_entropy_with_logits(logits[:, target_idx], t_prob)
+                    has_other = preserve_other_weight > 0 and bool(other_cols)
+                    dL_dlog = torch.autograd.grad(target_cls_loss, logits, retain_graph=has_other)[0][:, target_idx].detach()
+                    rest_loss = prox_loss
+                    if has_other:
+                        rest_loss = rest_loss + preserve_other_weight * F.binary_cross_entropy_with_logits(
+                            logits[:, other_cols], p0[:, other_cols]
+                        )
+
+                opt.zero_grad(set_to_none=True)
+                rest_loss.backward()
+                with torch.no_grad():
+                    g_dir = agent.predict_grad(s.detach(), target_idx)
+                g_target = (dL_dlog.unsqueeze(1) * g_dir) * mask
+                delta.grad = g_target if delta.grad is None else (delta.grad + g_target)
                 opt.step()
             if max_delta:
                 delta.data.clamp_(-max_delta, max_delta)
@@ -150,6 +187,9 @@ def main(argv=None):
     p.add_argument("--roll-batch", type=int, default=16)
     p.add_argument("--max-delta", type=float, default=None, help="Chặn |delta| khi rollout (mặc định lấy từ base agent)")
     p.add_argument("--min-res", type=int, default=None, help="Khóa tầng < min_res (mặc định lấy từ base agent)")
+    p.add_argument("--l1-weight", type=float, default=0.01)
+    p.add_argument("--l2-weight", type=float, default=0.05)
+    p.add_argument("--preserve-other-weight", type=float, default=0.1)
     p.add_argument("--focus", default="", help="Tên hoặc index lớp ưu tiên (rỗng = mọi lớp)")
     p.add_argument("--focus-prob", type=float, default=0.5)
 
@@ -213,16 +253,22 @@ def main(argv=None):
     if args.focus.strip():
         focus = [int(x.strip()) for x in args.focus.split(",") if x.strip()]
 
-    log(f"Thu thập quỹ đạo từ base agent ({n_tr_pick} train, {n_val_pick} val, {args.steps} bước, tắt early stop)...")
+    log(f"Thu thập quỹ đạo phản thực từ base agent ({n_tr_pick} train, {n_val_pick} val, {args.steps} bước, lr={args.lr_roll}, target~U(0,1))...")
+    roll_kw = dict(
+        max_delta=max_delta,
+        focus=focus,
+        focus_prob=args.focus_prob,
+        l1_weight=args.l1_weight,
+        l2_weight=args.l2_weight,
+        preserve_other_weight=args.preserve_other_weight,
+    )
     S_tr, P_tr, C_tr = _collect_agent_trajectories(
         G, blackbox, base_agent, ws_all, tr_pick, mask, args.steps, args.lr_roll,
-        args.record_every, mode, device, num_classes, batch=args.roll_batch,
-        max_delta=max_delta, focus=focus, focus_prob=args.focus_prob,
+        args.record_every, mode, device, num_classes, batch=args.roll_batch, **roll_kw,
     )
     S_val, P_val, C_val = _collect_agent_trajectories(
         G, blackbox, base_agent, ws_all, val_pick, mask, args.steps, args.lr_roll,
-        args.record_every, mode, device, num_classes, batch=args.roll_batch,
-        max_delta=max_delta, focus=focus, focus_prob=args.focus_prob,
+        args.record_every, mode, device, num_classes, batch=args.roll_batch, **roll_kw,
     )
     log(f"Số điểm thu được: train={len(S_tr)}, val={len(S_val)}.")
 
