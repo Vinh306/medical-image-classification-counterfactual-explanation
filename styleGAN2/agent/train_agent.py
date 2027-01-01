@@ -165,48 +165,103 @@ def _agent_grad(agent, s_t, c, idx):
 
 
 def rollout_and_label(G, blackbox, ws_all, base_idx, mask, n_steps, lr, record_every, mode, device,
-                      num_classes, agent=None, batch=8, grad_every=1, focus=None, focus_prob=0.5, max_delta=None):
+                      num_classes, agent=None, batch=8, grad_every=1, focus=None, focus_prob=0.5, max_delta=None,
+                      l1_weight=0.01, l2_weight=0.05, preserve_other_weight=0.1):
     if max_delta is None:
         max_delta = _CFG["max_delta"]
     S, H, P, GM, C, GR = [], [], [], [], [], []
-    for i in range(0, len(base_idx), batch):
-        ws_b = ws_all[base_idx[i:i + batch]].to(device)
-        B = len(ws_b)
-        with torch.no_grad():
-            base_styles = [st.detach() for st in G.synthesis.compute_styles(ws_b)]
-            s0 = G.synthesis.styles_to_vector(base_styles).detach()
-        c = _sample_classes(B, num_classes, focus, focus_prob, device)
-        sign = torch.randint(0, 2, (B, 1), device=device).float() * 2.0 - 1.0
-        idx = torch.arange(B, device=device)
-        delta = torch.zeros_like(s0, requires_grad=True)
-        opt = torch.optim.Adam([delta], lr=lr)
-        rec_idx = 0
+    req_states = None
+    if agent is not None:
+        req_states = [p_.requires_grad for p_ in agent.parameters()]
+        agent.requires_grad_(False)
+    try:
+        for i in range(0, len(base_idx), batch):
+            ws_b = ws_all[base_idx[i:i + batch]].to(device)
+            B = len(ws_b)
+            with torch.no_grad():
+                base_styles = [st.detach() for st in G.synthesis.compute_styles(ws_b)]
+                s0 = G.synthesis.styles_to_vector(base_styles).detach()
+                if agent is not None:
+                    logits0 = agent(s0)
+                    p0 = _probs(logits0, mode)
 
-        for t in range(n_steps):
-            s_t = s0 + delta.detach() * mask
-            record = t >= 1 and t % record_every == 0
             if agent is None:
-                h_t, lg_t, g_t = query_teacher(G, blackbox, s_t, base_styles, c, need_grad=True)
-                drive, has_g = g_t, True
+                c = _sample_classes(B, num_classes, focus, focus_prob, device)
+                sign = torch.randint(0, 2, (B, 1), device=device).float() * 2.0 - 1.0
             else:
-                drive = _agent_grad(agent, s_t, c, idx)
-                has_g = False
-                if record:
-                    has_g = (rec_idx % grad_every == 0)
-                    h_t, lg_t, g_t = query_teacher(G, blackbox, s_t, base_styles, c, need_grad=has_g)
-            if record:
-                S.append(s_t.detach().cpu())
-                H.append(h_t.cpu())
-                P.append(_probs(lg_t, mode).cpu())
-                GM.append(torch.full((B,), has_g, dtype=torch.bool))
-                if has_g:
-                    C.append(c.cpu())
-                    GR.append(g_t.cpu())
-                rec_idx += 1
-            delta.grad = -(sign * drive) * mask
-            opt.step()
-            if max_delta:
-                delta.data.clamp_(-max_delta, max_delta)  # vùng tin cậy: tránh s quá xa làm G tràn số (NaN)
+                target_idx = int(_sample_classes(1, num_classes, focus, focus_prob, device)[0].item())
+                c = torch.full((B,), target_idx, dtype=torch.long, device=device)
+                t_prob = torch.empty(B, device=device).uniform_(0.0, 1.0).clamp(1e-4, 1.0 - 1e-4)
+                other_cols = [col for col in range(num_classes) if col != target_idx]
+
+            delta = torch.zeros_like(s0, requires_grad=True)
+            opt = torch.optim.Adam([delta], lr=lr)
+            rec_idx = 0
+
+            for t in range(n_steps):
+                s_t = s0 + delta.detach() * mask
+                record = t >= 1 and t % record_every == 0
+                if agent is None:
+                    h_t, lg_t, g_t = query_teacher(G, blackbox, s_t, base_styles, c, need_grad=True)
+                    drive, has_g = g_t, True
+                    if record:
+                        S.append(s_t.detach().cpu())
+                        H.append(h_t.cpu())
+                        P.append(_probs(lg_t, mode).cpu())
+                        GM.append(torch.full((B,), has_g, dtype=torch.bool))
+                        C.append(c.cpu())
+                        GR.append(g_t.cpu())
+                        rec_idx += 1
+                    delta.grad = -(sign * drive) * mask
+                    opt.step()
+                else:
+                    if record:
+                        has_g = (rec_idx % grad_every == 0)
+                        h_t, lg_t, g_t = query_teacher(G, blackbox, s_t, base_styles, c, need_grad=has_g)
+                        S.append(s_t.detach().cpu())
+                        H.append(h_t.cpu())
+                        P.append(_probs(lg_t, mode).cpu())
+                        GM.append(torch.full((B,), has_g, dtype=torch.bool))
+                        if has_g:
+                            C.append(c.cpu())
+                            GR.append(g_t.cpu())
+                        rec_idx += 1
+                    with torch.enable_grad():
+                        s = s0 + delta * mask
+                        logits = agent(s)
+                        prox_loss = l1_weight * delta.abs().mean() + l2_weight * delta.square().mean()
+                        if mode == "softmax":
+                            p_other0 = p0[:, other_cols]
+                            p_other_sum = p_other0.sum(dim=1, keepdim=True).clamp_min(1e-6)
+                            target_dist = torch.zeros_like(p0)
+                            target_dist[:, target_idx] = t_prob
+                            if other_cols:
+                                target_dist[:, other_cols] = (1.0 - t_prob.unsqueeze(1)) * (p_other0 / p_other_sum)
+                            cls_loss = -(target_dist * F.log_softmax(logits, dim=1)).sum(dim=1).mean()
+                            dL_dlog = torch.autograd.grad(cls_loss, logits, retain_graph=False)[0][:, target_idx].detach()
+                            rest_loss = prox_loss
+                        else:
+                            target_cls_loss = F.binary_cross_entropy_with_logits(logits[:, target_idx], t_prob)
+                            has_other = preserve_other_weight > 0 and bool(other_cols)
+                            dL_dlog = torch.autograd.grad(target_cls_loss, logits, retain_graph=has_other)[0][:, target_idx].detach()
+                            rest_loss = prox_loss
+                            if has_other:
+                                rest_loss = rest_loss + preserve_other_weight * F.binary_cross_entropy_with_logits(
+                                    logits[:, other_cols], p0[:, other_cols]
+                                )
+                        opt.zero_grad(set_to_none=True)
+                        rest_loss.backward()
+                        with torch.no_grad():
+                            g_dir = agent.predict_grad(s.detach(), target_idx)
+                        g_target = (dL_dlog.unsqueeze(1) * g_dir) * mask
+                        delta.grad = g_target if delta.grad is None else (delta.grad + g_target)
+                        opt.step()
+                if max_delta:
+                    delta.data.clamp_(-max_delta, max_delta)  # vùng tin cậy: tránh s quá xa làm G tràn số (NaN)
+    finally:
+        if req_states is not None:
+            for p_, rq in zip(agent.parameters(), req_states):
+                p_.requires_grad_(rq)
 
     S_all, H_all, P_all = torch.cat(S, 0), torch.cat(H, 0), torch.cat(P, 0)
     gm, C_all, GR_all = torch.cat(GM, 0), torch.cat(C, 0), torch.cat(GR, 0)
@@ -356,6 +411,9 @@ def main():
     p.add_argument("--dagger-steps", type=int, default=60, help="Độ dài rollout bằng agent, nên gần số bước lúc triển khai")
     p.add_argument("--dagger-record-every", type=int, default=2)
     p.add_argument("--dagger-grad-every", type=int, default=4, help="Lấy gradient thật ở mỗi N điểm được ghi")
+    p.add_argument("--cf-l1-weight", type=float, default=0.01)
+    p.add_argument("--cf-l2-weight", type=float, default=0.05)
+    p.add_argument("--cf-preserve-other-weight", type=float, default=0.1)
     # Đánh giá quỹ đạo (không truy vấn blackbox khi agent dẫn đường)
     p.add_argument("--n-eval-traj", type=int, default=96)
     p.add_argument("--eval-steps", type=int, default=60)
@@ -541,6 +599,8 @@ def main():
                 G, blackbox, ws_tr_all, base, infer_mask, args.dagger_steps, args.roll_lr, args.dagger_record_every,
                 args.mode, device, num_classes, agent=agent, batch=args.roll_batch, grad_every=args.dagger_grad_every,
                 focus=focus, focus_prob=args.focus_prob,
+                l1_weight=args.cf_l1_weight, l2_weight=args.cf_l2_weight,
+                preserve_other_weight=args.cf_preserve_other_weight,
             )
             S_tr, P_tr, H_tr = torch.cat([S_tr, S_n]), torch.cat([P_tr, P_n]), torch.cat([H_tr, H_n])
             S_g, C_g, G_g = torch.cat([S_g, S_gn]), torch.cat([C_g, C_gn]), torch.cat([G_g, G_gn])
